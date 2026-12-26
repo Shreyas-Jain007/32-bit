@@ -12,3 +12,5 @@ Synthetic mock HTML/JSON fixtures mirroring all **8 live practice tasks** from `
 | `b9_1_mobile_kitchen_search.html` | `B9-1` | B9 | Tanish (`discovery.py`) | 3 distinct top-1 results for *disaster relief*, *open-air festival*, *community cooking course* |
 | `b9_2_cloudflare_workers_search.html` | `B9-2` | B9 | Tanish (`discovery.py`) | 3 distinct top-1 results for *finance*, *engineering*, *security* |
 | `h_fv_01_brindle_county.html` | `H-FV-01` | B5 / H-FV | Tanmay (`dates.py`) | Published, amended, suspended, repealed, and future effective dates around `2026-12-15` |
+| `b7_tables_and_charts.html` | `B7` | B7 | Shreyas (`slicer.py`) | Structured pricing table + inline SVG latency chart |
+| `b7_multicolumn.pdf` | `B7` | B7 | Shreyas (`slicer.py`) | Synthetic 2-column PDF + bordered table generated via `scripts/make_b7_pdf.py` |
