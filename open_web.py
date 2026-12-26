@@ -1345,21 +1345,25 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
 
     with _make_client(min(6.0, remaining)) as client:
         if vols is None:
-            try:
-                resp = client.get(f"https://aclanthology.org/venues/{venue}/")
-                if resp.status_code != 200:
-                    return []
-                found = sorted(
-                    set(re.findall(rf"/volumes/(\d{{4}}\.{re.escape(venue)}-(?:long|main|1))/", resp.text)),
-                    reverse=True,
-                )
-                if not found:
-                    return []
-                vols = found
-                with _CACHE_LOCK:
-                    _ACL_VENUES[venue] = vols
-            except Exception:
-                return []
+            for attempt in range(2):
+                if time.monotonic() >= deadline - 1.5:
+                    break
+                try:
+                    resp = client.get(f"https://aclanthology.org/venues/{venue}/")
+                    if resp.status_code == 200:
+                        found = sorted(
+                            set(re.findall(rf"/volumes/(\d{{4}}\.{re.escape(venue)}-(?:long|main|1))/", resp.text)),
+                            reverse=True,
+                        )
+                        if found:
+                            vols = found
+                            with _CACHE_LOCK:
+                                _ACL_VENUES[venue] = vols
+                            break
+                except Exception:
+                    continue
+        if not vols:
+            return []
 
         wants_prior = bool(_PRIOR_EDITION_RE.search(query))
         ordered = (vols[1:2] + vols[:1] + vols[2:4]) if (wants_prior and len(vols) >= 2) else vols[:4]
@@ -1370,7 +1374,7 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
             pdf_url = f"https://aclanthology.org/{vol}.0.pdf"
             try:
                 head = client.head(pdf_url)
-                if head.status_code != 200:
+                if head.status_code in (404, 410):
                     continue
             except Exception:
                 pass
