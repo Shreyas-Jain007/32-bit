@@ -360,18 +360,24 @@ def _run_inspect_pipeline(
         and len(doc.html or "") > 500_000
     )
     is_large_reference_html = (
-        any(
-            host in doc_url_low
-            for host in (
-                "wikipedia.org/",
-                "law.cornell.edu/",
-                "rfc-editor.org/",
-                "iana.org/",
-                "postgresql.org/",
-                "peps.python.org/",
-            )
+        (
+            ".sites.hack.produck.dev" not in doc_url_low
+            and len(doc.html or "") > 150_000
         )
-        and len(doc.html or "") > 100_000
+        or (
+            any(
+                host in doc_url_low
+                for host in (
+                    "wikipedia.org/",
+                    "law.cornell.edu/",
+                    "rfc-editor.org/",
+                    "iana.org/",
+                    "postgresql.org/",
+                    "peps.python.org/",
+                )
+            )
+            and len(doc.html or "") > 100_000
+        )
     )
     is_csv = "csv" in (doc.content_type or "").lower() or doc_url_low.split("?", 1)[0].split("#", 1)[0].endswith(".csv")
     if is_pdf and doc.body_bytes:
