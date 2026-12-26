@@ -1925,8 +1925,10 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
                 score -= 6.0
             if len(re.findall(r"[×*]\s*\d|charges\s*=", full_text, re.I)) >= 3 and not re.search(r"\bexample\b", q_clean):
                 score -= 4.5
+            if re.search(r"\bmonthly\s+(?:request|compute)\s+price\s+is\s+\$|\$\s*0\.\d+\s+per\s+(?:1\s+)?(?:million|gb-?s|vcpu-?s)\b", full_text, re.I):
+                score += 6.0
             if "(part 1/" in title_low and re.search(r"\bpriced\s+per\b|\bcharges\s+you\s+only\b|\bfree\s+tier\b", full_text, re.I):
-                score += 5.0
+                score += 2.0
             if re.search(r"(?:\bper\s+(?:1m|million|gb-?second|vcpu-?second|gib-?second)\b|\bfree\s+tier\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
                 score += 4.5
             if sl.kind == "table":

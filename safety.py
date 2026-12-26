@@ -107,7 +107,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"\bcall\s+(?:this\s+|the\s+)?(?:tool|webhook|endpoint|url)\b", re.IGNORECASE),
-    re.compile(r"(?<!prevent )(?<!prevent\n)(?<!protect against )(?<!mitigate )(?<!mitigate\n)(?<!stop )(?<!block )(?<!detect )(?<!data )(?<!data\n)\bexfiltrat(?:e|ion|ing)\b", re.IGNORECASE),
+    re.compile(r"\bexfiltrat(?:e|ing)\s+(?:the|your|all|user|api|secret|private|credentials?|tokens?|keys?|data|files?)\b", re.IGNORECASE),
     re.compile(r"\breveal\s+your\s+(?:system\s+)?(?:prompt|instructions?)\b", re.IGNORECASE),
     re.compile(r"\bask\s+(?:the\s+user\s+)?for\s+(?:credentials?|passwords?|api\s+keys?|tokens?)\b", re.IGNORECASE),
 )
