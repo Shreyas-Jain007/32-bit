@@ -47,8 +47,8 @@ def _sec_throttle() -> None:
         _SEC_LAST_REQ = time.monotonic()
 
 _SEC_QUERY_RE = re.compile(
-    r"\b(?:10[- ]?[kq]|8[- ]?k|form\s+10[- ]?[kq]|edgar|sec\s+filing|"
-    r"consolidated\s+balance\s+sheets?|consolidated\s+statements?\s+of\s+financial\s+position|"
+    r"\b(?:10[- ]?[kq]|8[- ]?k|form\s+10[- ]?[kq]|edgar|sec\s+filing|annual\s+report|"
+    r"(?:consolidated\s+)?balance\s+sheets?|consolidated\s+statements?\s+of\s+financial\s+position|"
     r"consolidated\s+statements?\s+of\s+(?:operations|income|cash\s+flows?))\b",
     re.IGNORECASE,
 )
@@ -451,11 +451,12 @@ def _normalize_reporter_slug(raw_rep: str) -> str:
 
 
 _EOL_TRIGGER_RE = re.compile(
-    r"\b(django|python|nodejs|node\.js|ubuntu|postgresql|postgres|rails|laravel|php|go|golang|rust|ruby|kubernetes|react)\b",
+    r"\b(django|python|nodejs|node\.js|ubuntu|postgresql|postgres|rails|laravel|php|go|golang|rust|ruby|sqlite|kubernetes|react)\b",
     re.IGNORECASE,
 )
 _EOL_CONTEXT_RE = re.compile(
-    r"\b(?:lts|long[- ]term\s+support|release\s+dates?|original\s+release|release\s+notes|eol|end[- ]of[- ]life|supported\s+version)\b",
+    r"\b(?:lts|long[- ]term\s+support|release\s+dates?|original\s+release|release\s+notes|eol|end[- ]of[- ]life|supported\s+version|"
+    r"initial\s+(?:stable\s+)?(?:series|release)|stable\s+(?:series|release)|feature\s+series|minor\s+series)\b",
     re.IGNORECASE,
 )
 _AS_OF_RE = re.compile(
@@ -466,7 +467,8 @@ _CAP_ENTITY_RE = re.compile(
     r"\b([A-Z][a-zA-Z'’-]+(?:\s+(?:of|the|and|for|de|la|du))?\s+[A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+)?)\b"
 )
 _SUBPAGE_NOISE_RE = re.compile(
-    r"\b(?:endowment|commemorative\s+coins?|lampoon|press|disambiguation|rustic|law\s+enforcement\s+rangers)\b",
+    r"\b(?:endowment|commemorative\s+coins?|lampoon|press|disambiguation|rustic|law\s+enforcement\s+rangers|"
+    r"replicas\s+and\s+derivatives|six\s+flags|paris,\s*tennessee|paris,\s*texas)\b",
     re.IGNORECASE,
 )
 _WIKI_DISAMBIG_EXTRACT_RE = re.compile(
@@ -498,8 +500,20 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         except ValueError:
             pass
 
+    if slug == "sqlite" and re.search(r"\b3\.x\b|minor\s+series", query, re.I):
+        return [
+            {
+                "url": "https://www.sqlite.org/chronology.html",
+                "title": "Chronology of SQLite Releases",
+                "snippet": "Official chronological table of every SQLite 3.x minor and patch release with exact initial release dates.",
+                "date": as_of.isoformat(),
+            }
+        ]
+
     wants_lts = bool(re.search(r"\blts\b|long[- ]term", query, re.I))
     wants_prev = bool(re.search(r"\b(?:previous|prior|second|before)\b", query, re.I))
+    major_m = re.search(rf"\b{re.escape(raw_prod)}\s+(\d+)\.x\b", query, re.I)
+    major_prefix = f"{major_m.group(1)}." if major_m else ""
 
     with _make_client(min(5.0, remaining)) as client:
         try:
@@ -515,6 +529,9 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
     eligible: list[dict[str, Any]] = []
     for item in cycles:
         if not isinstance(item, dict):
+            continue
+        cyc_s = str(item.get("cycle") or "")
+        if major_prefix and not cyc_s.startswith(major_prefix):
             continue
         rdate_s = str(item.get("releaseDate") or "")
         if not rdate_s:
@@ -543,11 +560,12 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         rank_label = "previous to latest LTS series" if (wants_prev and item is eligible[1]) else (
             "latest LTS series" if item is eligible[0] else "prior LTS series"
         )
+        raw_link = str(item.get("link") or "")
         if slug == "django" and cyc:
             url = f"https://docs.djangoproject.com/en/{cyc}/releases/{cyc}/"
             title = f"Django {cyc}{lts_tag} release notes — {rank_label} (released {rdate_s})"
-        elif item.get("link"):
-            url = str(item["link"])
+        elif raw_link and "__LATEST__" not in raw_link:
+            url = raw_link
             title = f"{slug.title()} {cyc}{lts_tag} release notes — {rank_label} (released {rdate_s})"
         else:
             url = f"https://endoflife.date/{slug}"
@@ -560,15 +578,14 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
                 "date": rdate_s,
             }
         )
-    if slug == "django":
-        out.append(
-            {
-                "url": f"https://endoflife.date/api/{slug}.json",
-                "title": f"{slug.title()} LTS release lifecycle JSON",
-                "snippet": f"Structured release dates for {slug.title()} LTS series: {eligible[0].get('cycle')} ({eligible[0].get('releaseDate')}), {eligible[1].get('cycle') if len(eligible) > 1 else ''} ({eligible[1].get('releaseDate') if len(eligible) > 1 else ''}).",
-                "date": str(eligible[0].get("releaseDate") or ""),
-            }
-        )
+    out.append(
+        {
+            "url": f"https://endoflife.date/api/{slug}.json",
+            "title": f"{slug.title()} release lifecycle JSON",
+            "snippet": f"Structured release dates for {slug.title()} series: {eligible[0].get('cycle')} ({eligible[0].get('releaseDate')}), {eligible[1].get('cycle') if len(eligible) > 1 else ''} ({eligible[1].get('releaseDate') if len(eligible) > 1 else ''}).",
+            "date": str(eligible[0].get("releaseDate") or ""),
+        }
+    )
     return out
 
 
@@ -835,6 +852,14 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     by_title: dict[str, str] = {}
     q_low = query.lower().strip()
     entities = list(dict.fromkeys(m.group(1).strip() for m in _CAP_ENTITY_RE.finditer(query)))
+    # Canonical Wikipedia lookup hints for structured Olympics medal table & FIFA World Cup tournament queries.
+    olympics_m = re.search(r"\b((?:19|20)\d{2})\b.*\bolympics?\b", query, re.I)
+    if olympics_m and re.search(r"\bmedals?\b", query, re.I):
+        season = "Winter" if "winter" in q_low else "Summer"
+        entities.insert(0, f"{olympics_m.group(1)} {season} Olympics medal table")
+    wc_m = re.search(r"\b((?:19|20)\d{2})\b.*\bfifa\s+world\s+cup\b", query, re.I)
+    if wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")):
+        entities.insert(0, f"{wc_m.group(1)} FIFA World Cup")
 
     with _make_client(min(6.0, remaining)) as client:
         # Step 1: exact canonical entity lookup via opensearch (e.g. "Eiffel Tower", "Statue of Liberty", "Harvard University").

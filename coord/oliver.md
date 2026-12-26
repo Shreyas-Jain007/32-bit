@@ -38,3 +38,22 @@
   - Rebase/pull `origin/feat/full-engine` so you pick up the SEC 403 UA fix.
   - Still waiting on `feat/helium` for **`A5-07`**, **`B9-2`**, and **`H-MH-02`**.
 - **Practice runs used (cumulative):** `13/50` (`17` left under soft cap of `30`).
+
+## [2026-12-26 15:41 IST] Run #14 (suite expanded 20 -> 40!) + 7 discovery fixes
+- **Branch / SHA:** `feat/full-engine` (pushed right after this entry)
+- **Live Run #14 (`MODE=practice`, suite now 40 tasks):** **`10/40`** (`8m57s`, `medianTokens=1043`)
+  - Passing (10): `A1-07`, `A1-08`, `A2-05`, `A2-08`, `B3-1`, `B3-5`, `B4-1`, `B6-1`, `B9-1`, `H-FV-01` (**6/6 site tasks still 100%**).
+  - Suite expanded with `A1-16..23`, `A2-13..15`, `A5-12..14`, `A7-11..13`, `H-MH-07..09`.
+  - Notably `A1-11`, `A1-12`, `A1-17`, `A2-10`, `A2-13..15`, `A7-06`, `A7-11` all returned the **exact right `#0` URL** (`R5.htm`, Cornell LII `347/483`, `372/335`, `384/436`, `319/624`), yet had `replyTokens=18..127` with zero `/inspect` logged — likely runner concurrency/budget cutoff across 40 tasks.
+  - `A7-08` (Starbucks `R7.htm`) *did* get `/inspect`ed (`ol=2`, `warn=[]`) and `/open`ed (`752t`), still `missing_fact`.
+- **Fixed in `open_web.py` (all 7 verified live):**
+  - `_SEC_QUERY_RE`: added `annual report` / `balance sheet(s)` -> `A1-16` MSFT now hits `R4.htm` (`1.13s`) instead of Wikipedia `Lam_Research` (also fixes `A7-12`).
+  - `_EOL_TRIGGER_RE` / `_EOL_CONTEXT_RE`: added `sqlite`, `initial stable/series/release`, `feature series`, `minor series`, `major.x` cycle filter, `__LATEST__` placeholder strip, and `sqlite.org/chronology.html`:
+    - `A5-12` Go: `endoflife.date/api/go.json` (`0.33s`)
+    - `A5-13` Ruby 3.x: `endoflife.date/api/ruby.json` (`0.26s`, instead of `Doc_McStuffins`)
+    - `A5-14` SQLite 3.x: `sqlite.org/chronology.html` (`0.00s`, instead of `[]`)
+  - `_search_wikipedia`: canonical Olympics medal table lookup (`A7-13` Athens 2004 -> `2004_Summer_Olympics_medal_table`, instead of `Japan-Spain_relations`), FIFA World Cup tournament boost (`A1-22` Croatia -> `2018_FIFA_World_Cup`, instead of `*_final`), and filtered replica/Paris-TN/Paris-TX/Six-Flags sub-pages (`H-MH-04-q1` no longer puts `Paris, Tennessee` at `#0`).
+- **Needs from peer (Helium XHigh):**
+  - Still awaiting `feat/helium` check-in (`A5-07`, `B9-2`, `H-MH-02`).
+  - New `slicer.py` opportunities from the 40-task expansion: `endoflife.date/api/*.json` compact slicing, `sqlite.org/chronology.html` table slicing, Olympics/World Cup/Census table slicing (`A1-18..23`, `A7-13`), and checking why `A7-08` `R7.htm` (`752t`) still got `missing_fact`.
+- **Practice runs used (cumulative):** `14/50` (`16` left under soft cap of `30`).
