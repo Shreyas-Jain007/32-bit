@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Literal
@@ -105,11 +107,21 @@ _fetch_locks_guard = threading.Lock()
 _fetch_locks: dict[tuple[str, str], threading.Lock] = {}
 
 
+_in_flight = 0
+_in_flight_lock = threading.Lock()
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    yield
-    fetcher.close_browser_worker()
-    fetcher.close_http_client()
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=48, thread_name_prefix="agent-search")
+    loop.set_default_executor(executor)
+    try:
+        yield
+    finally:
+        fetcher.close_browser_worker()
+        fetcher.close_http_client()
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(
@@ -374,193 +386,242 @@ async def health() -> JSONResponse:
     return JSONResponse({"status": "ok", "contract": CONTRACT})
 
 
+def _enter_req() -> int:
+    global _in_flight
+    with _in_flight_lock:
+        _in_flight += 1
+        return _in_flight
+
+
+def _exit_req() -> None:
+    global _in_flight
+    with _in_flight_lock:
+        _in_flight = max(0, _in_flight - 1)
+
+
 @app.post("/find")
 async def find(request: Request) -> JSONResponse:
+    t0 = time.monotonic()
+    inflight = _enter_req()
     try:
-        req = FindRequest.model_validate(await request.json())
-    except (json.JSONDecodeError, ValidationError):
-        return _err("unsupported", "Invalid /find request body.")
-    if req.contract != CONTRACT:
-        return _err("unsupported", f"Unsupported contract: {req.contract}")
-    if req.source and not _is_http_url(req.source.search_url):
-        return _err("unsupported", "source.search_url must be HTTP(S).")
+        try:
+            req = FindRequest.model_validate(await request.json())
+        except (json.JSONDecodeError, ValidationError):
+            _debug_log({"ep": "/find", "status": 400, "err": "bad_request", "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("unsupported", "Invalid /find request body.")
+        if req.contract != CONTRACT:
+            return _err("unsupported", f"Unsupported contract: {req.contract}")
+        if req.source and not _is_http_url(req.source.search_url):
+            return _err("unsupported", "source.search_url must be HTTP(S).")
 
-    account = _to_contracts_account(req.account)
-    try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(_run_find, req, account),
-            timeout=SOFT_TIMEOUT_S + 2.0,
-        )
-    except asyncio.TimeoutError:
-        return _err("internal", "Search exceeded time budget.", status_code=504, account=account)
-    except Exception as exc:
-        return _err("internal", f"Search failed: {type(exc).__name__}", status_code=500, account=account)
+        account = _to_contracts_account(req.account)
+        try:
+            results = await asyncio.wait_for(
+                asyncio.to_thread(_run_find, req, account),
+                timeout=SOFT_TIMEOUT_S + 2.0,
+            )
+        except asyncio.TimeoutError:
+            _debug_log({"ep": "/find", "status": 504, "err": "timeout", "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("internal", "Search exceeded time budget.", status_code=504, account=account)
+        except Exception as exc:
+            _debug_log({"ep": "/find", "status": 500, "err": type(exc).__name__, "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("internal", f"Search failed: {type(exc).__name__}", status_code=500, account=account)
 
-    payload: dict[str, Any] = {"results": results[:MAX_RESULTS]}
-    if not payload["results"] and req.source is None and os.environ.get("MODE") == "check":
-        payload["results"] = [
+        payload: dict[str, Any] = {"results": results[:MAX_RESULTS]}
+        if not payload["results"] and req.source is None and os.environ.get("MODE") == "check":
+            payload["results"] = [
+                {
+                    "url": f"http://127.0.0.1:{request.url.port or 8787}/health",
+                    "title": f"Smoke-check target for: {req.query[:120]}",
+                    "date": None,
+                    "trust": 0.1,
+                    "why": "Local MODE=check smoke-check target (no source.search_url or search API key set).",
+                }
+            ]
+        while _json_size(payload) > MAX_BYTES["/find"] and payload["results"]:
+            payload["results"].pop()
+        _debug_log(
             {
-                "url": f"http://127.0.0.1:{request.url.port or 8787}/health",
-                "title": f"Smoke-check target for: {req.query[:120]}",
-                "date": None,
-                "trust": 0.1,
-                "why": "Local MODE=check smoke-check target (no source.search_url or search API key set).",
+                "ep": "/find",
+                "status": 200,
+                "dt_ms": round((time.monotonic() - t0) * 1000),
+                "inflight": inflight,
+                "resp_bytes": _json_size(payload),
+                "query": req.query[:120],
+                "role": req.role,
+                "freshness": req.freshness.max_age_days if req.freshness else None,
+                "source_url": req.source.search_url if req.source else None,
+                "n_results": len(payload["results"]),
+                "top_urls": [r.get("url") for r in payload["results"][:3]],
             }
-        ]
-    while _json_size(payload) > MAX_BYTES["/find"] and payload["results"]:
-        payload["results"].pop()
-    _debug_log(
-        {
-            "ep": "/find",
-            "query": req.query[:120],
-            "role": req.role,
-            "freshness": req.freshness.max_age_days if req.freshness else None,
-            "source_url": req.source.search_url if req.source else None,
-            "n_results": len(payload["results"]),
-            "top_urls": [r.get("url") for r in payload["results"][:3]],
-        }
-    )
-    return _bounded_json(payload, MAX_BYTES["/find"])
+        )
+        return _bounded_json(payload, MAX_BYTES["/find"])
+    finally:
+        _exit_req()
 
 
 @app.post("/inspect")
 async def inspect(request: Request) -> JSONResponse:
+    t0 = time.monotonic()
+    inflight = _enter_req()
     try:
-        req = InspectRequest.model_validate(await request.json())
-    except (json.JSONDecodeError, ValidationError):
-        return _err("unsupported", "Invalid /inspect request body.")
-    if req.contract != CONTRACT:
-        return _err("unsupported", f"Unsupported contract: {req.contract}")
-    if not _is_http_url(req.url):
-        return _err("unsupported", "URL must be HTTP(S).")
+        try:
+            req = InspectRequest.model_validate(await request.json())
+        except (json.JSONDecodeError, ValidationError):
+            _debug_log({"ep": "/inspect", "status": 400, "err": "bad_request", "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("unsupported", "Invalid /inspect request body.")
+        if req.contract != CONTRACT:
+            return _err("unsupported", f"Unsupported contract: {req.contract}")
+        if not _is_http_url(req.url):
+            return _err("unsupported", "URL must be HTTP(S).")
 
-    account = _to_contracts_account(req.account)
-    try:
-        outline, slices_by_id, warnings, _status = await asyncio.wait_for(
-            asyncio.to_thread(_run_inspect_pipeline, req.url, req.query, account),
-            timeout=SOFT_TIMEOUT_S + 2.0,
-        )
-    except asyncio.TimeoutError:
-        return _bounded_json(
-            {
-                "outline": [],
-                "warnings": [{"code": "partial", "detail": "Inspect exceeded soft time budget."}],
-            },
-            MAX_BYTES["/inspect"],
-        )
-    except Exception as exc:
-        return _err("internal", f"Inspect failed: {type(exc).__name__}", status_code=500, account=account)
+        account = _to_contracts_account(req.account)
+        try:
+            outline, slices_by_id, warnings, _status = await asyncio.wait_for(
+                asyncio.to_thread(_run_inspect_pipeline, req.url, req.query, account),
+                timeout=SOFT_TIMEOUT_S + 2.0,
+            )
+        except asyncio.TimeoutError:
+            _debug_log({"ep": "/inspect", "status": 200, "err": "timeout", "url": req.url, "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _bounded_json(
+                {
+                    "outline": [],
+                    "warnings": [{"code": "partial", "detail": "Inspect exceeded soft time budget."}],
+                },
+                MAX_BYTES["/inspect"],
+            )
+        except Exception as exc:
+            _debug_log({"ep": "/inspect", "status": 500, "err": type(exc).__name__, "url": req.url, "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("internal", f"Inspect failed: {type(exc).__name__}", status_code=500, account=account)
 
-    key = (req.url, _account_scope(req.account))
-    _cache_put(key, slices_by_id, warnings)
+        key = (req.url, _account_scope(req.account))
+        _cache_put(key, slices_by_id, warnings)
 
-    trimmed_outline = list(outline[:MAX_SLICES])
-    out_warnings = _serialize_warnings(warnings, account)
-    payload: dict[str, Any] = {"outline": trimmed_outline, "warnings": out_warnings}
+        trimmed_outline = list(outline[:MAX_SLICES])
+        out_warnings = _serialize_warnings(warnings, account)
+        payload: dict[str, Any] = {"outline": trimmed_outline, "warnings": out_warnings}
 
-    was_trimmed = False
-    while _json_size(payload) > MAX_BYTES["/inspect"] and trimmed_outline:
-        trimmed_outline.pop()
-        was_trimmed = True
-    if was_trimmed and not any(w["code"] == "partial" for w in out_warnings):
-        out_warnings.append({"code": "partial", "detail": "Outline trimmed to fit 64 KiB cap."})
+        was_trimmed = False
         while _json_size(payload) > MAX_BYTES["/inspect"] and trimmed_outline:
             trimmed_outline.pop()
-    _debug_log(
-        {
-            "ep": "/inspect",
-            "url": req.url,
-            "query": req.query[:120],
-            "outline_len": len(trimmed_outline),
-            "warnings": [w["code"] for w in out_warnings],
-            "warn_details": [w["detail"][:100] for w in out_warnings] if not trimmed_outline else [],
-        }
-    )
-    return _bounded_json(payload, MAX_BYTES["/inspect"])
+            was_trimmed = True
+        if was_trimmed and not any(w["code"] == "partial" for w in out_warnings):
+            out_warnings.append({"code": "partial", "detail": "Outline trimmed to fit 64 KiB cap."})
+            while _json_size(payload) > MAX_BYTES["/inspect"] and trimmed_outline:
+                trimmed_outline.pop()
+        _debug_log(
+            {
+                "ep": "/inspect",
+                "status": 200,
+                "dt_ms": round((time.monotonic() - t0) * 1000),
+                "inflight": inflight,
+                "resp_bytes": _json_size(payload),
+                "url": req.url,
+                "query": req.query[:120],
+                "outline_len": len(trimmed_outline),
+                "warnings": [w["code"] for w in out_warnings],
+                "warn_details": [w["detail"][:100] for w in out_warnings] if not trimmed_outline else [],
+            }
+        )
+        return _bounded_json(payload, MAX_BYTES["/inspect"])
+    finally:
+        _exit_req()
 
 
 @app.post("/open")
 async def open_slice(request: Request) -> JSONResponse:
+    t0 = time.monotonic()
+    inflight = _enter_req()
     try:
-        req = OpenRequest.model_validate(await request.json())
-    except (json.JSONDecodeError, ValidationError):
-        return _err("unsupported", "Invalid /open request body.")
-    if req.contract != CONTRACT:
-        return _err("unsupported", f"Unsupported contract: {req.contract}")
-    if not _is_http_url(req.url):
-        return _err("unsupported", "URL must be HTTP(S).")
-
-    account = _to_contracts_account(req.account)
-    key = (req.url, _account_scope(req.account))
-    cached = _cache_get(key)
-    doc_warnings: list[WarningItem] = []
-
-    if cached is None:
         try:
-            _outline, slices_by_id, doc_warnings, status = await asyncio.wait_for(
-                asyncio.to_thread(_run_inspect_pipeline, req.url, "", account),
-                timeout=SOFT_TIMEOUT_S + 2.0,
-            )
-        except asyncio.TimeoutError:
-            return _err("internal", "Open exceeded time budget.", status_code=504, account=account)
-        except Exception as exc:
-            return _err("internal", f"Open failed: {type(exc).__name__}", status_code=500, account=account)
-        if status in (401, 403):
-            return _err("blocked", f"HTTP {status} from target.", status_code=403, account=account)
-        if status == 404:
-            return _err("not_found", "HTTP 404 from target.", status_code=404, account=account)
-        _cache_put(key, slices_by_id, doc_warnings)
-    else:
-        slices_by_id, doc_warnings = cached
+            req = OpenRequest.model_validate(await request.json())
+        except (json.JSONDecodeError, ValidationError):
+            _debug_log({"ep": "/open", "status": 400, "err": "bad_request", "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("unsupported", "Invalid /open request body.")
+        if req.contract != CONTRACT:
+            return _err("unsupported", f"Unsupported contract: {req.contract}")
+        if not _is_http_url(req.url):
+            return _err("unsupported", "URL must be HTTP(S).")
 
-    rec = slices_by_id.get(req.slice_id)
-    if rec is None:
-        return _err("not_found", f"No such slice: {req.slice_id[:100]}", status_code=404, account=account)
+        account = _to_contracts_account(req.account)
+        key = (req.url, _account_scope(req.account))
+        cached = _cache_get(key)
+        doc_warnings: list[WarningItem] = []
 
-    combined_warnings = list(rec.warnings) + list(doc_warnings)
-    out_warnings = _serialize_warnings(combined_warnings, account)
+        if cached is None:
+            try:
+                _outline, slices_by_id, doc_warnings, status = await asyncio.wait_for(
+                    asyncio.to_thread(_run_inspect_pipeline, req.url, "", account),
+                    timeout=SOFT_TIMEOUT_S + 2.0,
+                )
+            except asyncio.TimeoutError:
+                _debug_log({"ep": "/open", "status": 504, "err": "timeout", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+                return _err("internal", "Open exceeded time budget.", status_code=504, account=account)
+            except Exception as exc:
+                _debug_log({"ep": "/open", "status": 500, "err": type(exc).__name__, "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+                return _err("internal", f"Open failed: {type(exc).__name__}", status_code=500, account=account)
+            if status in (401, 403):
+                return _err("blocked", f"HTTP {status} from target.", status_code=403, account=account)
+            if status == 404:
+                return _err("not_found", "HTTP 404 from target.", status_code=404, account=account)
+            _cache_put(key, slices_by_id, doc_warnings)
+        else:
+            slices_by_id, doc_warnings = cached
 
-    content = rec.content
-    envelope_overhead = len(
-        json.dumps(
+        rec = slices_by_id.get(req.slice_id)
+        if rec is None:
+            _debug_log({"ep": "/open", "status": 404, "err": "no_such_slice", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+            return _err("not_found", f"No such slice: {req.slice_id[:100]}", status_code=404, account=account)
+
+        combined_warnings = list(rec.warnings) + list(doc_warnings)
+        out_warnings = _serialize_warnings(combined_warnings, account)
+
+        content = rec.content
+        envelope_overhead = len(
+            json.dumps(
+                {
+                    "slice_id": rec.slice_id,
+                    "kind": rec.kind,
+                    "content": "",
+                    "date": rec.date,
+                    "warnings": out_warnings,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        max_content_bytes = max(1024, MAX_BYTES["/open"] - envelope_overhead - 256)
+        if len(content.encode("utf-8")) > max_content_bytes:
+            content = _truncate_at_boundary(content, max_content_bytes)
+            if not any(w["code"] == "partial" for w in out_warnings):
+                out_warnings.append({"code": "partial", "detail": "Content truncated to fit 256 KiB cap."})
+                out_warnings = out_warnings[:MAX_WARNINGS]
+
+        _debug_log(
+            {
+                "ep": "/open",
+                "status": 200,
+                "dt_ms": round((time.monotonic() - t0) * 1000),
+                "inflight": inflight,
+                "url": req.url,
+                "slice_id": req.slice_id,
+                "kind": rec.kind,
+                "content_len": len(content),
+                "date": rec.date,
+                "warnings": [w["code"] for w in out_warnings],
+            }
+        )
+        return _bounded_json(
             {
                 "slice_id": rec.slice_id,
                 "kind": rec.kind,
-                "content": "",
+                "content": content,
                 "date": rec.date,
                 "warnings": out_warnings,
             },
-            ensure_ascii=False,
-        ).encode("utf-8")
-    )
-    max_content_bytes = max(1024, MAX_BYTES["/open"] - envelope_overhead - 256)
-    if len(content.encode("utf-8")) > max_content_bytes:
-        content = _truncate_at_boundary(content, max_content_bytes)
-        if not any(w["code"] == "partial" for w in out_warnings):
-            out_warnings.append({"code": "partial", "detail": "Content truncated to fit 256 KiB cap."})
-            out_warnings = out_warnings[:MAX_WARNINGS]
-
-    _debug_log(
-        {
-            "ep": "/open",
-            "url": req.url,
-            "slice_id": req.slice_id,
-            "kind": rec.kind,
-            "content_len": len(content),
-            "date": rec.date,
-            "warnings": [w["code"] for w in out_warnings],
-        }
-    )
-    return _bounded_json(
-        {
-            "slice_id": rec.slice_id,
-            "kind": rec.kind,
-            "content": content,
-            "date": rec.date,
-            "warnings": out_warnings,
-        },
-        MAX_BYTES["/open"],
-    )
+            MAX_BYTES["/open"],
+        )
+    finally:
+        _exit_req()
 
 
 def main() -> None:

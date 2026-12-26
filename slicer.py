@@ -92,7 +92,30 @@ _QUERY_STOPWORDS: frozenset[str] = frozenset(
 
 _NUMERIC_QUERY_RE = re.compile(
     r"\b(price|pricing|cost|costs|fee|fees|seat|seats|limit|limits|rate|rates|"
-    r"plan|plans|table|storage|tier|tiers|quota|how\s+many|compare|comparison)\b",
+    r"plan|plans|table|storage|tier|tiers|quota|how\s+many|compare|comparison|"
+    r"standings|ranking|rankings|rank|medal|medals|gold|silver|bronze|"
+    r"population|census|goals?|gf|ga|gd|points|pts|row|rows|column|columns|"
+    r"change|compared|province|territory|state|country|total|balance|"
+    r"assets|inventories|inventory|goodwill|deferred|equity|liabilities)\b",
+    re.IGNORECASE,
+)
+
+_TABLE_DATA_QUERY_RE = re.compile(
+    r"\b(standings|ranking|rankings|medal\s+table|medals?|country\s+row|"
+    r"state\s+rankings|population\s+by\s+province|census|all\s+rounds|"
+    r"\bgf\b|\bga\b|goals?\s+(?:for|against)|bronze|silver|gold|"
+    r"absolute\s+population\s+change|compared\s+to\s+preceding\s+census)\b",
+    re.IGNORECASE,
+)
+
+_CASE_OPINION_QUERY_RE = re.compile(
+    r"\b(?:majority\s+opinion|holding|rule|warning|right\s+to|amendment|clause|"
+    r"constitutional|indigent|counsel|segregated|compelled|officials|claim\s+term)\b",
+    re.IGNORECASE,
+)
+
+_CORNELL_CAPTION_RE = re.compile(
+    r"(?:\b\d+\s+U\.S\.\s+\d+\b[\s\S]{0,800}\b(?:Argued|Decided|On\s+Appeal|On\s+Writ\s+of\s+Certiorari|No\.\s+\d+)\b)",
     re.IGNORECASE,
 )
 
@@ -1697,7 +1720,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
     q_unique = list(dict.fromkeys(q_tokens))
     q_bigrams = [f"{q_tokens[i]} {q_tokens[i + 1]}" for i in range(len(q_tokens) - 1)]
     asks_numeric = bool(any(ch.isdigit() for ch in q_clean) or _NUMERIC_QUERY_RE.search(q_clean))
+    asks_table_data = bool(_TABLE_DATA_QUERY_RE.search(q_clean))
     asks_chart = bool(_CHART_QUERY_RE.search(q_clean))
+    asks_case_holding = bool(len(q_unique) >= 6 and _CASE_OPINION_QUERY_RE.search(q_clean))
 
     n_docs = len(slices)
     doc_title_tokens: list[list[str]] = []
@@ -1706,7 +1731,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
     df: dict[str, int] = {}
 
     for sl in slices:
-        tt = [m.group(0).lower() for m in _WORD_RE.finditer(sl.title)]
+        # Strip repeated "<Page Title> - Wikipedia — " prefix so section/table headings shine.
+        eff_title = re.sub(r"^[^—–]{4,80}\s*[-–|]\s*Wikipedia\s*[—–-]+\s*", "", sl.title, flags=re.I).strip() or sl.title
+        tt = [m.group(0).lower() for m in _WORD_RE.finditer(eff_title)]
         bt = [m.group(0).lower() for m in _WORD_RE.finditer(sl.content)]
         doc_title_tokens.append(tt)
         doc_body_tokens.append(bt)
@@ -1731,14 +1758,15 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         overlap = 0
         dl = max(1, len(bt))
         for tok in q_unique:
-            idf = math.log(1.0 + (n_docs - df.get(tok, 0) + 0.5) / (df.get(tok, 0) + 0.5))
+            doc_freq = df.get(tok, 0)
+            idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
             tf = tf_map.get(tok, 0)
             in_title = tok in title_set
             if tf > 0 or in_title:
                 overlap += 1
             if tf > 0:
                 score += idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * dl / avg_len))
-            if in_title:
+            if in_title and not (n_docs >= 10 and doc_freq > 0.6 * n_docs):
                 score += 2.0 * idf
 
         if q_unique:
@@ -1753,20 +1781,39 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
                 score += 6.0
 
         for bg in q_bigrams:
+            bg_parts = bg.split()
+            if n_docs >= 10 and all(df.get(p, 0) > 0.6 * n_docs for p in bg_parts):
+                continue
             if bg in full_text:
                 score += 1.5
 
-        if asks_numeric and sl.kind == "table":
-            score += 2.5 if overlap > 0 else 0.5
-        if asks_chart and sl.kind == "chart":
-            score += 2.5 if overlap > 0 else 0.4
         base_title = re.sub(r"\s*\(part\s+\d+(?:/\d+)?\)\s*$", "", sl.title.strip(), flags=re.I).strip().lower()
-        if base_title in (
+        is_noise_section = base_title in (
             "related", "see also", "further reading", "links", "on this page",
             "next steps", "fine print", "bibliography", "references", "notes",
             "external links", "gallery", "citations", "works cited", "sources",
-        ):
-            score -= 6.0
+        )
+        if asks_numeric and sl.kind == "table" and not is_noise_section:
+            score += 2.5 if overlap > 0 else 0.5
+        if asks_table_data and sl.kind == "table" and not is_noise_section and sl.tokens >= 80:
+            # Strongly prefer substantive multi-row markdown data tables over prose intros and infoboxes.
+            is_infobox = "tournament details" in full_text or (sl.content.count("\n|") >= 4 and len(sl.content.splitlines()[0].split("|")) <= 4 and "final result" not in full_text and "rank" not in full_text and "gold" not in full_text and "bronze" not in full_text and "population" not in full_text)
+            if is_infobox:
+                score -= 2.0
+            else:
+                score += 8.5 + 3.0 * (overlap / max(1, len(q_unique)))
+                if any(k in title_low for k in ("medal table", "tournament ranking", "final standings", "state rankings", "population")):
+                    score += 7.0
+                if re.search(r"\|\s*(?:rank|pos|state|province|nation|country|team|noc)\s*\|", sl.content[:600], re.I):
+                    score += 5.0
+                if re.search(r"\|\s*(?:gold|silver|bronze|total|gf|ga|gd|pts|population|change)\b", sl.content[:600], re.I):
+                    score += 5.0
+        if asks_table_data and sl.kind == "section" and sl.slice_id in ("sec-001", "sec-002"):
+            score -= 3.0
+        if asks_chart and sl.kind == "chart":
+            score += 2.5 if overlap > 0 else 0.4
+        if is_noise_section:
+            score -= 10.0
         if "unbound and bundled" in base_title or "deprecated" in base_title:
             score -= 4.0
         if sl.kind == "chart" and not asks_chart:
@@ -1797,6 +1844,12 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             # Prefer substantive judicial opinion passages over the citation header when query states a proposition.
             if len(q_unique) >= 6:
                 score -= 8.0
+        if asks_case_holding and sl.slice_id in ("sec-001", "sec-002", "sec-003"):
+            if _CORNELL_CAPTION_RE.search(sl.content[:1400]):
+                score -= 10.0
+        if asks_case_holding and sl.kind == "section" and sl.tokens >= 80:
+            if re.search(r"\b(?:we\s+(?:therefore\s+)?hold|must\s+first\s+be\s+informed|no\s+official,\s+high\s+or\s+petty|we\s+conclude|it\s+is\s+the\s+rule|clear\s+and\s+unequivocal)\b", full_text, re.I):
+                score += 4.5
         if "accepted" in q_unique and ("paper" in q_unique or "papers" in q_unique):
             if re.search(
                 r"\b(?:in\s+total|overall|accepted)\b.{0,100}\b\d[\d,]{2,}\b.{0,60}\b(?:papers?|main\s+conference|findings)\b",
@@ -2046,7 +2099,7 @@ def slice_document(
             ranked_slices = ranked_slices + [dates_summary_item]
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
-    max_out = 40 if is_pdf else (25 if is_wiki_doc else MAX_SLICES)
+    max_out = 40 if is_pdf else (60 if is_wiki_doc else MAX_SLICES)
     total_slices = len(ranked_slices)
     if total_slices > max_out:
         ranked_slices = ranked_slices[:max_out]

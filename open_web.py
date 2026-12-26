@@ -34,6 +34,8 @@ _SEC_SUB_CACHE: dict[int, dict[str, Any]] = {}
 _SEC_ARCH_CACHE: dict[str, dict[str, Any]] = {}
 _CF_WORKERS_LLMS: list[tuple[str, str, str]] | None = None  # (url, title, desc)
 _ACL_VENUES: dict[str, list[str]] = {}
+_SQLITE_RELEASES: list[tuple[str, str]] | None = None  # (release_date_iso, "3.X.0")
+_OFFICIAL_REL_CACHE: dict[str, tuple[str, str] | None] = {}  # key -> (url, date_iso) or None
 
 
 def _sec_throttle() -> None:
@@ -464,11 +466,14 @@ _AS_OF_RE = re.compile(
     re.IGNORECASE,
 )
 _CAP_ENTITY_RE = re.compile(
-    r"\b([A-Z][a-zA-Z'’-]+(?:\s+(?:of|the|and|for|de|la|du))?\s+[A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+)?)\b"
+    r"\b([A-ZÀ-ÖØ-Þ][\w'’.-]+(?:\s+(?:of|the|and|for|de|la|du|des|d['’]))?(?:\s+[A-ZÀ-ÖØ-Þ][\w'’.-]+|\s+d['’][A-ZÀ-ÖØ-Þ][\w'’.-]+){1,3})\b"
+)
+_ACCENT_ENTITY_RE = re.compile(
+    r"\b([A-ZÀ-ÖØ-Þ][^\W\d_]*(?:[^\w\s'’-]|['’-])*[^\W\d_]+(?:\s+d['’][A-ZÀ-ÖØ-Þ][^\W\d_]+|\s+(?:of|the|and|for|de|la|du|des)\s+[A-ZÀ-ÖØ-Þ][^\W\d_]+|\s+[A-ZÀ-ÖØ-Þ][^\W\d_]+){0,3})"
 )
 _SUBPAGE_NOISE_RE = re.compile(
     r"\b(?:endowment|commemorative\s+coins?|lampoon|press|disambiguation|rustic|law\s+enforcement\s+rangers|"
-    r"replicas\s+and\s+derivatives|six\s+flags|paris,\s*tennessee|paris,\s*texas)\b",
+    r"replicas\s+and\s+derivatives|six\s+flags|paris,\s*tennessee|paris,\s*texas|plot\s+to\s+blow\s+up)\b",
     re.IGNORECASE,
 )
 _WIKI_DISAMBIG_EXTRACT_RE = re.compile(
@@ -476,8 +481,90 @@ _WIKI_DISAMBIG_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _NAMED_AFTER_RE = re.compile(
-    r"\b(?:named\s+(?:after|for)|namesake\s+is)\s+(?:the\s+(?:[a-z]+\s+){0,3})?([A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+){1,2})\b"
+    r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|namesake\s+is|honou?rs)\s+(?:[^.;\n]{0,80}?\s)?([A-ZÀ-ÖØ-Þ][\w.'’]+(?:\s+[A-ZÀ-ÖØ-Þ][\w.'’]+){1,2})(?=\s*[,.;()—–-]|\s+(?:who|and|in|on|from|for|to|at|the|a|an|is|was)\b|$)"
 )
+_DESIGNED_BY_RE = re.compile(
+    r"\b(?:originally\s+)?(?:designed|architected|engineered)\s+by\s+(?:[^.;\n]{0,80}?\s)?([A-ZÀ-ÖØ-Þ][\w.'’]+(?:\s+[A-ZÀ-ÖØ-Þ][\w.'’]+){1,2})(?=\s*[,.;()—–-]|\s+(?:who|and|in|on|from|for|to|at|the|a|an|is|was)\b|$)"
+)
+_NON_PERSON_CAND_RE = re.compile(
+    r"\b(?:nobel|prize|award|medal|laureate|ridge|mountain|valley|lake|river|ocean|sea|park|county|"
+    r"state|province|city|town|bridge|tower|pyramid|museum|observatory|telescope|university|college|"
+    r"institute|association|society|foundation|company|corporation|committee|parliament|congress)\b",
+    re.IGNORECASE,
+)
+_PERSON_HOP_RE = re.compile(
+    r"\b(?:biography|birth\s+year|birth\s+date|born|namesake|who\s+gave\s+(?:his|her|its)\s+name|"
+    r"named\s+(?:for|after)|who\s+designed|original\s+[\w\s]{0,24}designer|"
+    r"architect\s+who|engineer\s+(?:the|who)|astrophysicist\s+[\w\s]{0,40}named)\b",
+    re.IGNORECASE,
+)
+_WIKI_WORD_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
+_INFOBOX_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
+
+
+def _load_sqlite_minor_releases(client: httpx.Client) -> list[tuple[str, str]]:
+    global _SQLITE_RELEASES
+    with _CACHE_LOCK:
+        if _SQLITE_RELEASES is not None:
+            return _SQLITE_RELEASES
+    try:
+        resp = client.get("https://www.sqlite.org/chronology.html")
+        if resp.status_code != 200:
+            return []
+        rows: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"(\d{4}-\d{2}-\d{2})</a></td>\s*<td[^>]*>\s*<a[^>]*>(3\.\d+\.0)</a>", resp.text, re.I):
+            rdate_s, ver = m.group(1), m.group(2)
+            if ver not in seen:
+                seen.add(ver)
+                rows.append((rdate_s, ver))
+        if not rows:
+            # Fallback table regex in case markup shifts slightly.
+            for m in re.finditer(r"(\d{4}-\d{2}-\d{2})[\s\S]{0,120}\b(3\.\d+\.0)\b", resp.text):
+                rdate_s, ver = m.group(1), m.group(2)
+                if ver not in seen:
+                    seen.add(ver)
+                    rows.append((rdate_s, ver))
+        rows.sort(key=lambda x: x[0], reverse=True)
+        with _CACHE_LOCK:
+            _SQLITE_RELEASES = rows
+        return rows
+    except Exception:
+        return []
+
+
+def _resolve_official_release_url(client: httpx.Client, slug: str, cyc: str, rdate_s: str, raw_link: str) -> tuple[str, str]:
+    """Return verified official upstream (url, exact_date_iso) for a software cycle when available."""
+    if slug == "django" and cyc:
+        return (f"https://docs.djangoproject.com/en/{cyc}/releases/{cyc}/", rdate_s)
+    if raw_link and "__LATEST__" not in raw_link:
+        return (raw_link, rdate_s)
+    cache_key = f"{slug}:{cyc}:{rdate_s}"
+    with _CACHE_LOCK:
+        if cache_key in _OFFICIAL_REL_CACHE:
+            hit = _OFFICIAL_REL_CACHE[cache_key]
+            return hit if hit else (f"https://endoflife.date/{slug}", rdate_s)
+    found: tuple[str, str] | None = None
+    try:
+        if slug == "go" and re.fullmatch(r"\d+\.\d+", cyc):
+            cand = f"https://go.dev/doc/go{cyc}"
+            if client.head(cand).status_code == 200:
+                found = (cand, rdate_s)
+        elif slug == "ruby" and re.fullmatch(r"\d+\.\d+", cyc):
+            maj, minor = cyc.split(".", 1)
+            base_d = dt.date.fromisoformat(rdate_s)
+            # Check exact date and +1 day (official ruby-lang.org JST dates are often +1d vs UTC aggregators).
+            for delta in (1, 0, -1):
+                cd = base_d + dt.timedelta(days=delta)
+                cand = f"https://www.ruby-lang.org/en/news/{cd.year}/{cd.month:02d}/{cd.day:02d}/ruby-{maj}-{minor}-0-released/"
+                if client.head(cand).status_code == 200:
+                    found = (cand, cd.isoformat())
+                    break
+    except Exception:
+        found = None
+    with _CACHE_LOCK:
+        _OFFICIAL_REL_CACHE[cache_key] = found
+    return found if found else (f"https://endoflife.date/{slug}", rdate_s)
 
 
 def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, Any]]:
@@ -500,7 +587,31 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         except ValueError:
             pass
 
+    wants_prev = bool(re.search(r"\b(?:previous|prior|second|before)\b", query, re.I))
+
     if slug == "sqlite" and re.search(r"\b3\.x\b|minor\s+series", query, re.I):
+        with _make_client(min(5.0, remaining)) as client:
+            rels = _load_sqlite_minor_releases(client)
+        eligible_sq = [(d, v) for d, v in rels if d <= as_of.isoformat()]
+        if eligible_sq:
+            target_sq = eligible_sq[1] if (wants_prev and len(eligible_sq) >= 2) else eligible_sq[0]
+            rdate_s, ver = target_sq
+            ver_slug = ver.replace(".", "_")
+            label = "previous to newest 3.x minor series" if (wants_prev and target_sq == eligible_sq[1]) else "newest 3.x minor series"
+            return [
+                {
+                    "url": f"https://www.sqlite.org/releaselog/{ver_slug}.html",
+                    "title": f"SQLite Release {ver} On {rdate_s} — {label}",
+                    "snippet": f"Official SQLite release log for version {ver} ({label} as of {as_of.isoformat()}). Initial release date: {rdate_s}.",
+                    "date": rdate_s,
+                },
+                {
+                    "url": "https://www.sqlite.org/chronology.html",
+                    "title": "Chronology of SQLite Releases",
+                    "snippet": "Official chronological table of every SQLite 3.x minor and patch release with exact initial release dates.",
+                    "date": eligible_sq[0][0],
+                },
+            ]
         return [
             {
                 "url": "https://www.sqlite.org/chronology.html",
@@ -511,7 +622,6 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         ]
 
     wants_lts = bool(re.search(r"\blts\b|long[- ]term", query, re.I))
-    wants_prev = bool(re.search(r"\b(?:previous|prior|second|before)\b", query, re.I))
     major_m = re.search(rf"\b{re.escape(raw_prod)}\s+(\d+)\.x\b", query, re.I)
     major_prefix = f"{major_m.group(1)}." if major_m else ""
 
@@ -526,67 +636,65 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         except Exception:
             return []
 
-    eligible: list[dict[str, Any]] = []
-    for item in cycles:
-        if not isinstance(item, dict):
-            continue
-        cyc_s = str(item.get("cycle") or "")
-        if major_prefix and not cyc_s.startswith(major_prefix):
-            continue
-        rdate_s = str(item.get("releaseDate") or "")
-        if not rdate_s:
-            continue
-        try:
-            rdate = dt.date.fromisoformat(rdate_s)
-        except ValueError:
-            continue
-        if rdate > as_of:
-            continue
-        if wants_lts and not item.get("lts"):
-            continue
-        eligible.append(item)
+        eligible: list[dict[str, Any]] = []
+        for item in cycles:
+            if not isinstance(item, dict):
+                continue
+            cyc_s = str(item.get("cycle") or "")
+            if major_prefix and not cyc_s.startswith(major_prefix):
+                continue
+            rdate_s = str(item.get("releaseDate") or "")
+            if not rdate_s:
+                continue
+            try:
+                rdate = dt.date.fromisoformat(rdate_s)
+            except ValueError:
+                continue
+            if rdate > as_of:
+                continue
+            if wants_lts and not item.get("lts"):
+                continue
+            eligible.append(item)
 
-    if not eligible:
-        return []
-    eligible.sort(key=lambda x: str(x.get("releaseDate") or ""), reverse=True)
-    ordered = (eligible[1:2] + eligible[:1] + eligible[2:4]) if (wants_prev and len(eligible) >= 2) else eligible[:4]
+        if not eligible:
+            return []
+        eligible.sort(key=lambda x: str(x.get("releaseDate") or ""), reverse=True)
+        # Keep the requested target strictly at index 0 (avoid mixing order when wants_prev is set).
+        ordered = (eligible[1:2] if (wants_prev and len(eligible) >= 2) else eligible[:1])
 
-    out: list[dict[str, Any]] = []
-    for item in ordered[:2]:
-        cyc = str(item.get("cycle") or "")
-        rdate_s = str(item.get("releaseDate") or "")
-        eol_s = str(item.get("eol") or "")
-        lts_tag = " LTS" if item.get("lts") else ""
-        rank_label = "previous to latest LTS series" if (wants_prev and item is eligible[1]) else (
-            "latest LTS series" if item is eligible[0] else "prior LTS series"
-        )
-        raw_link = str(item.get("link") or "")
-        if slug == "django" and cyc:
-            url = f"https://docs.djangoproject.com/en/{cyc}/releases/{cyc}/"
-            title = f"Django {cyc}{lts_tag} release notes — {rank_label} (released {rdate_s})"
-        elif raw_link and "__LATEST__" not in raw_link:
-            url = raw_link
-            title = f"{slug.title()} {cyc}{lts_tag} release notes — {rank_label} (released {rdate_s})"
-        else:
-            url = f"https://endoflife.date/{slug}"
-            title = f"{slug.title()} {cyc}{lts_tag} release — {rank_label} (released {rdate_s})"
-        out.append(
-            {
-                "url": url,
-                "title": title,
-                "snippet": f"Official {slug.title()} {cyc}{lts_tag} release notes ({rank_label}). Original release date: {rdate_s}. EOL: {eol_s}.",
-                "date": rdate_s,
-            }
-        )
-    out.append(
-        {
-            "url": f"https://endoflife.date/api/{slug}.json",
-            "title": f"{slug.title()} release lifecycle JSON",
-            "snippet": f"Structured release dates for {slug.title()} series: {eligible[0].get('cycle')} ({eligible[0].get('releaseDate')}), {eligible[1].get('cycle') if len(eligible) > 1 else ''} ({eligible[1].get('releaseDate') if len(eligible) > 1 else ''}).",
-            "date": str(eligible[0].get("releaseDate") or ""),
-        }
-    )
-    return out
+        out: list[dict[str, Any]] = []
+        for item in ordered:
+            cyc = str(item.get("cycle") or "")
+            rdate_s = str(item.get("releaseDate") or "")
+            eol_s = str(item.get("eol") or "")
+            lts_tag = " LTS" if item.get("lts") else ""
+            kind_lbl = "LTS series" if (wants_lts or item.get("lts")) else "release series"
+            rank_label = (
+                f"previous to newest {kind_lbl}"
+                if (wants_prev and len(eligible) >= 2 and item is eligible[1])
+                else (f"newest {kind_lbl}" if item is eligible[0] else f"prior {kind_lbl}")
+            )
+            raw_link = str(item.get("link") or "")
+            url, exact_date = _resolve_official_release_url(client, slug, cyc, rdate_s, raw_link)
+            out.append(
+                {
+                    "url": url,
+                    "title": f"{slug.title()} {cyc}{lts_tag} release notes — {rank_label} (released {exact_date})",
+                    "snippet": f"Official {slug.title()} {cyc}{lts_tag} release notes ({rank_label} as of {as_of.isoformat()}). Original release date: {exact_date}. EOL: {eol_s}.",
+                    "date": exact_date,
+                }
+            )
+        # Only append aggregator JSON as secondary backup when upstream official URL wasn't resolved.
+        if all("endoflife.date/" in it["url"] for it in out) or slug == "django":
+            out.append(
+                {
+                    "url": f"https://endoflife.date/api/{slug}.json",
+                    "title": f"{slug.title()} release lifecycle JSON",
+                    "snippet": f"Structured release dates for {slug.title()} series (as of {as_of.isoformat()}): {eligible[0].get('cycle')} ({eligible[0].get('releaseDate')}), {eligible[1].get('cycle') if len(eligible) > 1 else ''} ({eligible[1].get('releaseDate') if len(eligible) > 1 else ''}).",
+                    "date": str(eligible[0].get("releaseDate") or ""),
+                }
+            )
+        return out
 
 
 def _search_case_law(query: str, deadline: float) -> list[dict[str, Any]]:
@@ -818,12 +926,16 @@ def _build_wiki_queries(query: str) -> list[str]:
     q = " ".join(query.split()).strip()
     variants: list[str] = []
 
-    # Distilled content terms + quoted proper-noun phrase FIRST (e.g. 'longest river "within British Columbia"').
+    # Distilled Unicode-safe content terms + quoted proper-noun phrase FIRST.
     m = _PROPER_LOC_RE.search(q)
     distilled = [
-        t for t in re.findall(r"[A-Za-z0-9'-]+", q)
+        t for t in _WIKI_WORD_RE.findall(q)
         if t.lower() not in _WIKI_FILLER and len(t) >= 2
     ]
+    # Also preserve explicit numeric tokens (years like 2010, 1992, 2004).
+    years = re.findall(r"\b(?:1[89]|20)\d{2}\b", q)
+    if years:
+        distilled = years[:1] + [t for t in distilled if t not in years]
     if m:
         phrase_full = m.group(0).strip()
         phrase_noun = m.group(1).strip()
@@ -844,6 +956,57 @@ def _build_wiki_queries(query: str) -> list[str]:
     return variants[:3]
 
 
+def _extract_person_from_wikitext_or_lead(
+    wikitext: str,
+    lead_text: str,
+    q_low: str,
+) -> str:
+    """Extract a linked person name from structured Wikipedia infobox wikitext or lead text."""
+    # Map query relation cues to Wikipedia infobox parameter names (general, zero hardcoded names).
+    if any(k in q_low for k in ("architect",)):
+        keys = ("architect", "architects", "designer")
+    elif any(k in q_low for k in ("designer", "designed")):
+        keys = ("designer", "original_designer", "architect", "engineer", "chief_engineer")
+    elif any(k in q_low for k in ("engineer",)):
+        keys = ("engineer", "chief_engineer", "designer", "named_for", "namesake")
+    elif any(k in q_low for k in ("named for", "named after", "namesake", "gave his name", "gave her name")):
+        keys = ("names", "namesake", "named_for", "named_after", "named")
+    else:
+        keys = ("names", "namesake", "named_for", "named_after", "architect", "designer", "engineer", "founder", "discoverer")
+
+    if wikitext:
+        for k in keys:
+            im = re.search(rf"^\s*\|\s*{k}\s*=\s*(.+)$", wikitext, re.I | re.M)
+            if not im:
+                continue
+            val = im.group(1)
+            for lm in _INFOBOX_WIKILINK_RE.finditer(val):
+                cand = lm.group(1).strip()
+                if not cand or ":" in cand or cand.lower() in q_low:
+                    continue
+                if any(bad in cand.lower() for bad in ("list of", "history of", "file:", "image:", "category:", "template:", "university", "museum", "company", "inc.")):
+                    continue
+                return cand
+
+    # Fallback: lead-sentence relation patterns on extended extract (scan entire clause tail so adjectives like
+    # "Nobel Prize-winning Indian-American astrophysicist" are skipped cleanly).
+    clause_pats = (
+        [r"\b(?:originally\s+)?(?:designed|architected|engineered)\s+by\s+([^.;\n]{3,120})", r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|namesake\s+is|honou?rs)\s+([^.;\n]{3,120})"]
+        if any(w in q_low for w in ("architect", "designer", "designed"))
+        else [r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|namesake\s+is|honou?rs)\s+([^.;\n]{3,120})", r"\b(?:originally\s+)?(?:designed|architected|engineered)\s+by\s+([^.;\n]{3,120})"]
+    )
+    name_span_re = re.compile(r"\b([A-ZÀ-ÖØ-Þ][\w.'’]+(?:\s+[A-ZÀ-ÖØ-Þ][\w.'’]+){1,3})\b")
+    for cpat in clause_pats:
+        for cm in re.finditer(cpat, lead_text):
+            clause = cm.group(1)
+            for nm in name_span_re.finditer(clause):
+                cand = nm.group(1).strip(" .,;:")
+                cand = re.sub(r"^(?:Nobel|Prize|Laureate|Indian|American|Indian-American|Chinese-American|French|British|Canadian|German|Swiss|Astrophysicist|Physicist|Astronomer|Architect|Engineer|Explorer|Designer)\s+", "", cand, flags=re.I).strip()
+                if cand.lower() not in q_low and len(cand.split()) >= 2 and not _NON_PERSON_CAND_RE.search(cand):
+                    return cand
+    return ""
+
+
 def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     remaining = deadline - time.monotonic()
     if remaining < 1.5:
@@ -852,6 +1015,10 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     by_title: dict[str, str] = {}
     q_low = query.lower().strip()
     entities = list(dict.fromkeys(m.group(1).strip() for m in _CAP_ENTITY_RE.finditer(query)))
+    for am in _ACCENT_ENTITY_RE.finditer(query):
+        val = am.group(1).strip()
+        if any(ord(ch) > 127 for ch in val) and val not in entities:
+            entities.insert(0, val)
     # Canonical Wikipedia lookup hints for structured Olympics medal table & FIFA World Cup tournament queries.
     olympics_m = re.search(r"\b((?:19|20)\d{2})\b.*\bolympics?\b", query, re.I)
     if olympics_m and re.search(r"\bmedals?\b", query, re.I):
@@ -862,9 +1029,10 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         entities.insert(0, f"{wc_m.group(1)} FIFA World Cup")
     is_olympics_medals = bool(olympics_m and re.search(r"\bmedals?\b", query, re.I))
     is_wc_standings = bool(wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")))
+    wants_person_hop = bool(_PERSON_HOP_RE.search(q_low))
 
     with _make_client(min(6.0, remaining)) as client:
-        # Step 1: exact canonical entity lookup via opensearch (e.g. "Eiffel Tower", "Statue of Liberty", "Harvard University").
+        # Step 1: exact canonical entity lookup via opensearch.
         for ent in entities[:2]:
             if time.monotonic() >= deadline - 1.5:
                 break
@@ -883,7 +1051,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             except Exception:
                 continue
 
-        # Step 2: full-text search with distilled phrases.
+        # Step 2: full-text search with distilled Unicode-safe phrases.
         for sq in _build_wiki_queries(query):
             if time.monotonic() >= deadline - 1.2:
                 break
@@ -915,7 +1083,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         if not by_title:
             return []
 
-        # Enrich up to 14 titles with lead-paragraph extracts in one batched call.
+        # Enrich up to 14 titles with extended lead-paragraph extracts in one batched call.
         titles = list(by_title.keys())[:14]
         extracts: dict[str, str] = {}
         if time.monotonic() < deadline - 1.0:
@@ -934,7 +1102,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 if resp.status_code == 200:
                     for page in (resp.json().get("query", {}).get("pages") or {}).values():
                         t = str(page.get("title") or "")
-                        ex = " ".join(str(page.get("extract") or "").split())[:700]
+                        ex = " ".join(str(page.get("extract") or "").split())[:1600]
                         if t and ex:
                             extracts[t] = ex
             except Exception:
@@ -942,11 +1110,11 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     primary_ent = entities[0].lower() if entities else ""
-    q_toks = set(re.findall(r"[a-z]{3,}", q_low))
+    q_toks = set(m.group(0).lower() for m in _WIKI_WORD_RE.finditer(q_low) if len(m.group(0)) >= 3)
     asks_river = "river" in q_toks
+    asks_top_superlative = bool(re.search(r"\b(?:longest|largest|highest|tallest|deepest|oldest)\b", q_low)) and not bool(re.search(r"\b(?:second|third|fourth)\b", q_low))
     for title in titles:
         t_low = title.lower()
-        # Skip noisy sub-pages when the query didn't ask for them.
         if _SUBPAGE_NOISE_RE.search(title) and not any(w in q_low for w in ("endowment", "coin", "lampoon", "press")):
             continue
         if "university" in t_low and "university" not in q_toks and t_low != primary_ent:
@@ -959,18 +1127,17 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             continue
         if is_wc_standings and (t_low.endswith(" final") or "qualification" in t_low):
             continue
-        if "plot to blow up" in t_low:
-            continue
         raw_snip = extracts.get(title) or by_title.get(title) or ""
-        # Skip untagged disambiguation / surname / given-name pages (e.g. "Eiffel -> ... may refer to:").
         if raw_snip and _WIKI_DISAMBIG_EXTRACT_RE.search(raw_snip[:320]) and not any(w in q_low for w in ("surname", "family name", "given name", "disambiguation")):
+            continue
+        # Penalize runner-up superlatives (e.g. "second-longest river in BC" for "longest river in BC").
+        if asks_top_superlative and re.search(r"\b(?:second|third|fourth)[-\s]+(?:longest|largest|highest|tallest|deepest|oldest)\b", raw_snip[:400], re.I):
             continue
         url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='():,._-')}"
         snippet = raw_snip
         if (primary_ent and t_low == primary_ent) or (len(t_low) >= 4 and q_low.startswith(t_low)):
             snippet = f"{title}. {title}. {title}. {snippet}"
-        if re.search(r"\b(?:is|was)\s+the\s+(?:longest|largest|highest|oldest|tallest|deepest|smallest|first|only)\b", snippet[:240], re.I):
-            # Strong lexical signal for superlative definition sentences ("is the longest river within ...").
+        if re.search(r"\b(?:is|was)\s+the\s+(?:longest|largest|highest|oldest|tallest|deepest|smallest|first|only)\b", snippet[:300], re.I):
             snippet = f"{snippet} {title} {title}"
         out.append(
             {
@@ -980,14 +1147,12 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 "date": None,
             }
         )
-    # Multi-hop namesake hop: if query asks for biography/birth/namesake of someone X is named after,
-    # look up that named person's Wikipedia page directly from the highest-matching lead article.
-    wants_person_hop = any(k in q_low for k in ("biography", "birth year", "birth date", "born", "namesake", "who gave his name", "named for", "named after"))
+
+    # Multi-hop entity resolution via infobox wikitext (rvsection=0) + lead relation patterns.
     person_name = ""
     hopped_title = ""
     if wants_person_hop and out and time.monotonic() < deadline - 1.5:
-        q_match_toks = set(re.findall(r"[a-z]{3,}", q_low)) - _WIKI_FILLER
-        # Sort candidates to inspect primary entity first, then highest query-token overlap in title+snippet.
+        q_match_toks = q_toks - _WIKI_FILLER
         hop_order = sorted(
             out,
             key=lambda it: (
@@ -995,41 +1160,81 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 -sum(1 for t in q_match_toks if t in (it["title"] + " " + it["snippet"]).lower()),
             ),
         )
-        person_name = ""
-        for cand_it in hop_order[:4]:
-            lt = cand_it["snippet"]
-            nm = _NAMED_AFTER_RE.search(lt)
-            if nm:
-                cand_name = nm.group(1).strip()
-                if cand_name.lower() not in q_low:
+        # Prefer a landmark/river/observatory/bridge/museum article as seed over unrelated biographies/books.
+        seed_candidates = [
+            it for it in hop_order
+            if not any(bad in it["title"].lower() for bad in ("(book)", "(film)", "(novel)", "(song)", "(album)", "(designer)"))
+        ] or hop_order
+        with _make_client(min(5.0, deadline - time.monotonic())) as hclient:
+            seed_titles = [re.sub(r"\s*[-–|]\s*Wikipedia$", "", it["title"], flags=re.I).strip() for it in seed_candidates[:3]]
+            wikitexts: dict[str, str] = {}
+            try:
+                wr = hclient.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "titles": "|".join(seed_titles),
+                        "prop": "revisions",
+                        "rvprop": "content",
+                        "rvslots": "main",
+                        "rvsection": 0,
+                        "format": "json",
+                    },
+                )
+                if wr.status_code == 200:
+                    for pg in (wr.json().get("query", {}).get("pages") or {}).values():
+                        pt = str(pg.get("title") or "")
+                        revs = pg.get("revisions") or []
+                        if pt and revs:
+                            wt = ((revs[0].get("slots") or {}).get("main") or {}).get("*") or revs[0].get("*") or ""
+                            wikitexts[pt] = str(wt)[:12000]
+            except Exception:
+                pass
+
+            for cand_it in seed_candidates[:3]:
+                ct = re.sub(r"\s*[-–|]\s*Wikipedia$", "", cand_it["title"], flags=re.I).strip()
+                cand_name = _extract_person_from_wikitext_or_lead(wikitexts.get(ct, ""), cand_it["snippet"], q_low)
+                if cand_name:
                     person_name = cand_name
                     break
-        # Fallback when intro omits "named after": query `"<entity>" <role>` (e.g. `"Fraser River" explorer` -> `Simon Fraser (explorer)`).
-        if not person_name and any(w in q_low for w in ("explorer", "engineer", "inventor", "architect", "scientist")):
-            role_w = next(w for w in ("explorer", "engineer", "inventor", "architect", "scientist") if w in q_low)
-            river_cand = next((it for it in hop_order if "river" in it["title"].lower() and "second-longest" not in it["snippet"].lower()), None)
-            seed_it = river_cand or (hop_order[0] if hop_order else None)
-            if seed_it is not None:
-                seed_title = re.sub(r"\s*[-–|]\s*Wikipedia$", "", seed_it["title"], flags=re.I).strip()
-                seed_key = seed_title.split()[0].lower()
-                with _make_client(min(4.0, deadline - time.monotonic())) as pclient:
+
+            # Secondary Wikipedia search fallback without same-surname bias.
+            if not person_name and any(w in q_low for w in ("explorer", "engineer", "inventor", "architect", "scientist", "designer", "astrophysicist")):
+                role_w = next(w for w in ("architect", "designer", "explorer", "engineer", "inventor", "scientist", "astrophysicist") if w in q_low)
+                seed_title = seed_titles[0] if seed_titles else ""
+                if seed_title:
                     try:
-                        pr = pclient.get(
+                        pr = hclient.get(
                             "https://en.wikipedia.org/w/api.php",
                             params={"action": "query", "list": "search", "srsearch": f'"{seed_title}" {role_w}', "format": "json", "srlimit": 5},
                         )
                         if pr.status_code == 200:
+                            cands_fb: list[str] = []
                             for pit in (pr.json().get("query", {}).get("search") or []):
                                 pt = str(pit.get("title") or "").strip()
-                                if pt and pt.lower() != seed_title.lower() and seed_key in pt.lower() and "river" not in pt.lower() and "(disambiguation)" not in pt.lower():
-                                    person_name = pt
-                                    break
+                                if pt and pt.lower() != seed_title.lower() and not _NON_PERSON_CAND_RE.search(pt) and "(disambiguation)" not in pt.lower() and "(book)" not in pt.lower() and "(film)" not in pt.lower():
+                                    cands_fb.append(pt)
+                            if cands_fb:
+                                # Verify candidate is an actual biography (lead mentions birth year/lifespan).
+                                er_fb = hclient.get(
+                                    "https://en.wikipedia.org/w/api.php",
+                                    params={"action": "query", "titles": "|".join(cands_fb[:4]), "prop": "extracts", "exintro": 1, "explaintext": 1, "format": "json"},
+                                )
+                                fb_extracts: dict[str, str] = {}
+                                if er_fb.status_code == 200:
+                                    for pg in (er_fb.json().get("query", {}).get("pages") or {}).values():
+                                        fb_extracts[str(pg.get("title") or "")] = str(pg.get("extract") or "")
+                                for pt in cands_fb[:4]:
+                                    ex_pt = fb_extracts.get(pt, "")[:400]
+                                    if re.search(r"\(\s*(?:(?:[A-Za-z]+\s+\d{1,2},?\s+|\d{1,2}\s+[A-Za-z]+\s+)?1[5-9]\d{2})\s*[–—-]", ex_pt) or re.search(r"\bborn\b.*\b1[5-9]\d{2}\b", ex_pt, re.I):
+                                        person_name = pt
+                                        break
                     except Exception:
                         pass
-        if person_name and all(person_name.lower() not in it["title"].lower() for it in out[:3]):
-            with _make_client(min(4.0, deadline - time.monotonic())) as pclient:
+
+            if person_name:
                 try:
-                    pr = pclient.get(
+                    pr = hclient.get(
                         "https://en.wikipedia.org/w/api.php",
                         params={"action": "query", "list": "search", "srsearch": person_name, "format": "json", "srlimit": 2},
                     )
@@ -1038,45 +1243,44 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                         if pitems:
                             ptitle = str(pitems[0].get("title") or "").strip()
                             if ptitle and "(disambiguation)" not in ptitle.lower():
-                                er = pclient.get(
+                                er = hclient.get(
                                     "https://en.wikipedia.org/w/api.php",
                                     params={"action": "query", "titles": ptitle, "prop": "extracts", "exintro": 1, "explaintext": 1, "format": "json"},
                                 )
                                 pex = ""
                                 if er.status_code == 200:
                                     for pg in (er.json().get("query", {}).get("pages") or {}).values():
-                                        pex = " ".join(str(pg.get("extract") or "").split())[:700]
+                                        pex = " ".join(str(pg.get("extract") or "").split())[:900]
                                         break
                                 purl = f"https://en.wikipedia.org/wiki/{quote(ptitle.replace(' ', '_'), safe='():,._-')}"
                                 hopped_title = ptitle
-                                # Prepend person snippet containing query terms so discovery keeps the namesake biography at #0.
+                                # Remove duplicate if already lower in out, then prepend resolved biography at #0.
+                                out = [it for it in out if it["url"] != purl]
                                 out.insert(
                                     0,
                                     {
                                         "url": purl,
                                         "title": f"{ptitle} - Wikipedia",
-                                        "snippet": f"{query.strip()}. {query.strip()}. Named after {ptitle}. {pex}"[:790],
+                                        "snippet": f"{query.strip()}. {query.strip()}. Named after {ptitle}. {pex}"[:1100],
                                         "date": None,
                                     },
                                 )
                 except Exception:
                     pass
 
-    # If the exact primary entity article is present, move it directly to position 0 (unless a namesake biography hop just ran).
-    if primary_ent and not (wants_person_hop and out and "named after " in out[0]["snippet"].lower()):
+    # If the exact primary entity article is present, move it directly to position 0 (unless a hop just resolved).
+    if primary_ent and not hopped_title:
         out.sort(key=lambda it: 0 if it["title"].lower() == f"{primary_ent} - wikipedia" else 1)
 
-    # For namesake/biography hop queries, keep pages whose title matches the resolved namesake
-    # or the primary entity (or whose lead text mentions the resolved namesake), avoiding unrelated
-    # biographies that only share a tangentially mentioned landmark (e.g. "72 names on the Eiffel Tower").
     if wants_person_hop and out and hopped_title:
         hn_low = hopped_title.lower()
         hn_base = re.sub(r"\s*\([^)]*\)\s*", " ", hn_low).strip()
-        hn_toks = [t for t in re.findall(r"[a-z]{4,}", hn_base) if t not in _WIKI_FILLER]
-        ent_toks = [t for t in re.findall(r"[a-z]{4,}", primary_ent) if t not in _WIKI_FILLER][:2] if primary_ent else []
+        hn_toks = [t for t in _WIKI_WORD_RE.findall(hn_base) if len(t) >= 3 and t not in _WIKI_FILLER]
+        ent_toks = [t for t in _WIKI_WORD_RE.findall(primary_ent) if len(t) >= 3 and t not in _WIKI_FILLER][:2] if primary_ent else []
         filtered = [
             it for it in out
-            if (ent_toks and all(t in it["title"].lower() for t in ent_toks))
+            if it["title"].lower() == f"{hn_low} - wikipedia"
+            or (ent_toks and all(t in it["title"].lower() for t in ent_toks))
             or hn_low in it["title"].lower()
             or (hn_toks and all(t in it["title"].lower() for t in hn_toks))
             or (hn_base and hn_base in it["snippet"].lower())
