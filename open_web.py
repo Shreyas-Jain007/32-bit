@@ -669,6 +669,7 @@ _MULTIHOP_CUE_RE = re.compile(
     r"designed\s+by|engineered\s+by|built\s+by|founded\s+by|created\s+by|invented\s+by|"
     r"directed\s+by|written\s+by|composed\s+by|discovered\s+by|owned\s+by|"
     r"(?:author|writer|director|founder|co-founder|creator|inventor|composer|architect|engineer|designer|discoverer|ceo|president|capital|mayor|governor|monarch|king|queen|emperor|headquarters|parent\s+company|subsidiary|predecessor|successor|winner|host|currency|official\s+language|largest\s+city|tallest\s+building|longest\s+river|highest\s+mountain|deepest\s+lake)\s+of|"
+    r"\b(?:architect|designer|engineer|sculptor|composer)\s+(?:design|designs|designed|built|history|work)\b|"
     r"'s\s+(?:founder|author|director|creator|inventor|composer|architect|engineer|designer|ceo|president|capital|mayor|governor|spouse|wife|husband|father|mother|parent|child|son|daughter|alma\s+mater|headquarters|birthplace|river|namesake|successor|predecessor)|"
     r"runs\s+through|flows\s+through|flows\s+into|tributary\s+of|headquartered\s+in|located\s+in|died\s+in|born\s+in|whose|"
     r"(?:of|by|for|from|in)\s+the\s+(?:[a-z]+\s+){0,3}(?:of|by|for|from|in)"

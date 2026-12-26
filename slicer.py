@@ -1841,7 +1841,7 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             and sl.slice_id in ("sec-001", "sec-002", "sec-003", "sec-004")
             and sl.tokens >= 60
             and base_title not in ("overview", "contents", "on this page")
-            and any(k in q_unique for k in ("founded", "year", "born", "birth", "died", "death", "dedication", "dedicated", "namesake", "longest", "largest", "tallest", "highest", "deepest", "history", "biography", "explorer", "designed", "designer", "original", "architect", "capital", "currency", "population", "headquarters", "creator", "created", "author", "director", "inventor", "founder", "ceo"))
+            and any(k in q_unique for k in ("founded", "year", "born", "birth", "died", "death", "dedication", "dedicated", "namesake", "longest", "largest", "tallest", "highest", "deepest", "history", "biography", "explorer", "designed", "designer", "original", "architect", "capital", "currency", "population", "headquarters", "creator", "created", "author", "director", "inventor", "founder", "ceo", "daughter", "laureate", "woman", "prize"))
         ):
             score += 4.5
             if re.search(r"\b(?:born|founded|dedicated|established|designed\s+by|named\s+(?:after|for))\b", full_text, re.I) and re.search(r"\b(?:1[5-9]\d{2}|20\d{2})\b", full_text):
@@ -2231,6 +2231,39 @@ def slice_document(
         folded_drafts.append(cur)
         fi += 1
     drafts = folded_drafts
+
+    # On PDF documents, merge consecutive "(part 1/2)" + "(part 2/2)" chunks of the same page
+    # when combined tokens <= 950 so split tables/acceptance stats (e.g. ACL Program Chairs letters)
+    # remain intact inside a single /open call.
+    if is_pdf and len(drafts) >= 2:
+        pdf_merged: list[_DraftSlice] = []
+        pi = 0
+        while pi < len(drafts):
+            c1 = drafts[pi]
+            if (
+                pi + 1 < len(drafts)
+                and c1.kind == "section"
+                and drafts[pi + 1].kind == "section"
+                and re.search(r"\(part 1/2\)$", c1.title)
+                and re.search(r"\(part 2/2\)$", drafts[pi + 1].title)
+                and re.sub(r"\s*\(part 1/2\)$", "", c1.title) == re.sub(r"\s*\(part 2/2\)$", "", drafts[pi + 1].title)
+                and estimate_tokens(c1.content) + estimate_tokens(drafts[pi + 1].content) <= 950
+            ):
+                base_t = re.sub(r"\s*\(part 1/2\)$", "", c1.title)
+                pdf_merged.append(
+                    _DraftSlice(
+                        kind="section",
+                        title=base_t,
+                        content=f"{c1.content}\n\n{drafts[pi + 1].content}",
+                        trust_zone=c1.trust_zone,
+                        extra_warnings=(c1.extra_warnings or []) + (drafts[pi + 1].extra_warnings or []) or None,
+                    )
+                )
+                pi += 2
+                continue
+            pdf_merged.append(c1)
+            pi += 1
+        drafts = pdf_merged
 
     # On Wikipedia articles, attach the compact leading infobox table directly onto the opening
     # prose lead section so a single /open returns both prose context AND exact infobox facts
