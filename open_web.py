@@ -2205,7 +2205,9 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
     peps = _load_peps_index(deadline)
     if not peps:
         return []
-    qt = _toks(query)
+    # Treat hyphenated "built-in" as a single concept so "built" doesn't match "Built Distributions" (PEP 600).
+    q_pep = re.sub(r"\bbuilt-in\b", "builtin", q_low)
+    qt = _toks(q_pep) - {"built", "future", "version", "runtime", "annotations"}
     wants_accepted = "accepted" in q_low or "final" in q_low
     scored: list[tuple[float, dict[str, Any]]] = []
     for meta in peps.values():
@@ -2217,25 +2219,25 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
         ov = 0.0
         for w in qt:
             if w in t_toks:
-                ov += 2.0
+                ov += 2.5
             elif len(w) >= 5 and any(tt.startswith(w[:5]) or w.startswith(tt[:5]) for tt in t_toks if len(tt) >= 5):
-                ov += 1.2
+                ov += 2.0
         if ov < 2.0:
             continue
         if wants_accepted and status.lower() in ("final", "accepted", "active"):
             ov += 1.0
-        if "generics" in qt and "generics" in t_toks and "collections" in t_toks:
-            ov += 3.0
+        if "generics" in qt and "generics" in t_toks and ("collections" in t_toks or "collection" in qt):
+            ov += 4.0
         if "batteries" in qt and "dead" in qt and "batteries" in t_toks:
-            ov += 3.0
+            ov += 4.0
         if "parameter" in qt and "type" in qt and "syntax" in qt and {"type", "parameter", "syntax"} <= t_toks:
-            ov += 3.0
+            ov += 4.0
         scored.append((ov, meta))
     if not scored:
         return []
     scored.sort(key=lambda x: (-x[0], -int(x[1].get("number") or 0)))
     out: list[dict[str, Any]] = []
-    for _, meta in scored[:2]:
+    for _, meta in scored[:1]:
         num = meta.get("number")
         title = str(meta.get("title") or "")
         status = str(meta.get("status") or "")
@@ -2341,13 +2343,13 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
         # Motivation / topic match across ALL prizes of this laureate (handles 2-prize winners like Bardeen & Marie Curie!)
         m_toks = _toks(all_motivs)
         m_ov = len(qt & m_toks)
-        score += 4.0 * m_ov
+        score += 5.0 * m_ov
         # Exact motivation bigram match distinguishes e.g. "synthesis of new radioactive elements" from generic "radioactive".
         q_words_seq = re.findall(r"[a-z]+", q_low)
         for i in range(len(q_words_seq) - 1):
             bg = f"{q_words_seq[i]} {q_words_seq[i+1]}"
             if len(bg) >= 9 and bg in all_motivs:
-                score += 2.0
+                score += 2.5
         # Partial stem match (e.g. superconductivity/superconducting, arbitration, radioactive/radioactivity)
         for w in qt:
             if len(w) >= 6 and w not in m_toks and any(mt.startswith(w[:6]) for mt in m_toks if len(mt) >= 6):
@@ -2358,7 +2360,7 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
             score += 8.0
         # Birthplace match
         b_ov = len(alias_hits & b_toks)
-        score += 3.5 * b_ov
+        score += 5.0 * b_ov
         # Explicit year match
         for y in re.findall(r"\b(19\d{2}|20\d{2})\b", q_low):
             if y in all_years:
@@ -2390,9 +2392,11 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
     if not scored:
         return []
     scored.sort(key=lambda x: (-x[0], x[1]))
+    # Keep only the top decisive laureate when it clearly leads #2 (saves ~2-3k tokens on multi-hop runs).
+    limit = 1 if (len(scored) >= 2 and scored[0][0] >= scored[1][0] + 1.5) else 2
     out: list[dict[str, Any]] = []
     seen_u: set[str] = set()
-    for _, _, _, info in scored[:4]:
+    for _, _, _, info in scored[:limit]:
         u = info["url"]
         if u in seen_u:
             continue

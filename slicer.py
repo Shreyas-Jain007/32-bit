@@ -1872,6 +1872,14 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             # Prefer substantive judicial opinion passages over the citation header when query states a proposition.
             if len(q_unique) >= 6:
                 score -= 8.0
+        # On RFC / PEP / PostgreSQL spec docs, demote tiny header/breadcrumb/nav slices so real spec sections & tables rank #0.
+        if sl.tokens <= 90 and re.match(r"^(?:rfc\s+\d+|pep\s+\d+|postgresql:\s+documentation)", title_low):
+            score -= 15.0
+        if sl.kind == "table" and re.search(r"\bprev\b.*\bup\b.*\bhome\b.*\bnext\b", full_text, re.I) and sl.tokens <= 80:
+            score -= 15.0
+        if sl.kind == "table" and any(k in q_unique for k in ("table", "storage", "size", "range", "deprecated", "deprecation", "modules", "numeric", "real", "double", "precision")):
+            if re.search(r"\b(?:storage\s+size|deprecated|module|double\s+precision|smallint|bigint|numeric)\b", full_text, re.I):
+                score += 12.0
         if asks_case_holding and sl.slice_id in ("sec-001", "sec-002", "sec-003"):
             if _CORNELL_CAPTION_RE.search(sl.content[:1400]):
                 score -= 10.0
