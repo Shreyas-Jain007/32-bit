@@ -1878,11 +1878,14 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
                 score += 6.0
         if any(k in q_unique for k in ("designer", "original", "architect")) and re.search(r"\b(?:originally\s+)?designed\s+by\b", full_text, re.I):
             score += 6.0
-        # For docs pricing/limits queries, boost primary Pricing / Account plan limits sections.
+        # For docs pricing/limits queries, boost primary Pricing / Account plan limits sections
+        # (ahead of add-on sub-products like Vectorize / Durable Objects when not named in the query).
         if ("plan" in q_unique or "paid" in q_unique or "pricing" in q_unique):
             tl = sl.title.strip().lower()
             if tl in ("pricing", "workers", "account plan limits", "plan limits", "workers plans"):
                 score += 4.5
+                if re.search(r"\b(?:minimum\s+charge|included\s+per\s+month|additional\s+million)\b", full_text, re.I):
+                    score += 6.0
         # On security architecture docs, surface both isolation/sandboxing and V8 patch-gap/SLA sections.
         tl_low = sl.title.strip().lower()
         if tl_low in ("isolation", "sandboxing", "isolate security"):
