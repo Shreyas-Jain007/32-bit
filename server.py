@@ -124,7 +124,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     loop.set_default_executor(executor)
     # Pre-warm dateparser regex compilation once at startup to avoid ~4-5s GIL stall on first concurrent /inspect.
     try:
-        dates.extract_dates("<html><head><meta property='og:updated_time' content='2026-01-01'></head></html>", "https://example.com/")
+        dates.extract_dates("<html><head><meta property='og:updated_time' content='2026-12-16T19:38:01.954-0800'></head></html>", "https://example.com/")
     except Exception:
         pass
     try:

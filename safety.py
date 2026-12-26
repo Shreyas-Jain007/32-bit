@@ -548,32 +548,11 @@ _FAST_DIRECT_HIDDEN_ATTR_RE = re.compile(
 _FAST_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
-def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[tuple[str, str]], sheet_hidden: tuple[set[str], set[str]] | None = None) -> tuple[str, int]:
-    """Sub-50ms scan removing only hidden/obfuscated HTML blocks carrying injection cues."""
-    hidden_classes, hidden_ids = sheet_hidden or (set(), set())
-    stripped = 0
-    out_parts: list[str] = []
-    pos = 0
-    n = len(html)
-    # When stylesheet rules define hidden classes/IDs, build a targeted regex; otherwise jump ONLY to inline/attr hidden tags.
-    if hidden_classes or hidden_ids:
-        sel_tokens = [re.escape(x) for x in sorted(hidden_classes | hidden_ids) if len(x) >= 2][:40]
-        if sel_tokens:
-            cls_alt = "|".join(sel_tokens)
-            # Match strictly inside quoted style/class/id attributes (never backtrack over large data-mw JSON attrs).
-            pat = re.compile(
-                rf"<(div|span|p|section|aside|li|article|small|font|a|label)\b(?=(?:[^<>]|\n){{0,400}}?(?:\bclass\s*=\s*[\"'][^\"']*\b(?:{cls_alt})\b|\bid\s*=\s*[\"'](?:{cls_alt})[\"']|\bstyle\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|(?:text-indent|left|top)\s*:\s*-\d{{3,}})|\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*[\"']?true))([^<>]*)>",
-                re.IGNORECASE,
-            )
-        else:
-            pat = _FAST_DIRECT_HIDDEN_ATTR_RE
-    else:
-        pat = _FAST_DIRECT_HIDDEN_ATTR_RE
-    while pos < n:
-        m = pat.search(html, pos)
-        if not m:
-            out_parts.append(html[pos:])
-            break
+def _find_fast_hidden_spans(html: str, hidden_classes: set[str], hidden_ids: set[str]) -> list[tuple[int, int, str, str, bool]]:
+    """Return sorted candidate (start, end, tag_name, reason, is_css_hidden) without backtracking over non-hidden tags."""
+    cands: list[tuple[int, int, str, str, bool]] = []
+    # Pass 1: inline hidden style / hidden / aria-hidden="true"
+    for m in _FAST_DIRECT_HIDDEN_ATTR_RE.finditer(html):
         attrs = m.group(2)
         attrs_low = attrs.lower()
         is_css_hidden = False
@@ -584,33 +563,54 @@ def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[
             if _FAST_HIDDEN_STYLE_ATTR_RE.search(st_val):
                 is_css_hidden = True
                 reason = "inline hidden style"
-        if not is_css_hidden and (hidden_classes or hidden_ids):
-            cls_m = re.search(r"""class\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs, re.IGNORECASE)
-            if cls_m and hidden_classes:
-                cls_val = (cls_m.group(1) if cls_m.group(1) is not None else (cls_m.group(2) or "")).lower()
-                if any(c in hidden_classes for c in cls_val.split()):
-                    is_css_hidden = True
-                    reason = "stylesheet hidden class"
-            if not is_css_hidden and hidden_ids:
-                id_m = re.search(r"""id\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs, re.IGNORECASE)
-                if id_m:
-                    id_val = (id_m.group(1) if id_m.group(1) is not None else (id_m.group(2) or "")).lower().strip()
-                    if id_val in hidden_ids:
-                        is_css_hidden = True
-                        reason = "stylesheet hidden id"
-        is_hidden_attr = bool(re.search(r"""\bhidden(?:\s*=\s*["']?[^"'\s>]*["']?)?(?=\s|$)|aria-hidden\s*=\s*["']?true["']?""", attrs_low))
-        if not is_css_hidden and not is_hidden_attr:
-            out_parts.append(html[pos : m.end()])
-            pos = m.end()
+        if is_css_hidden or re.search(r"""\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*["']?true["']?""", attrs_low):
+            cands.append((m.start(), m.end(), m.group(1).lower(), reason, is_css_hidden))
+    # Pass 2: stylesheet hidden classes/IDs (matched directly inside class=/id= attr, never scanning data-mw JSON)
+    if hidden_classes:
+        cls_alt = "|".join(re.escape(x) for x in sorted(hidden_classes) if len(x) >= 2)[:600]
+        if cls_alt:
+            for cm in re.finditer(rf"""class\s*=\s*(?:"[^"]*\b(?:{cls_alt})\b[^"]*"|'[^']*\b(?:{cls_alt})\b[^']*')""", html, re.IGNORECASE):
+                lt = html.rfind("<", max(0, cm.start() - 300), cm.start())
+                gt = html.find(">", cm.end(), min(len(html), cm.end() + 300))
+                if lt >= 0 and gt > lt:
+                    tm = re.match(r"<(div|span|p|section|aside|li|article|small|font|a|label)\b", html[lt : gt + 1], re.IGNORECASE)
+                    if tm:
+                        cands.append((lt, gt + 1, tm.group(1).lower(), "stylesheet hidden class", True))
+    if hidden_ids:
+        id_alt = "|".join(re.escape(x) for x in sorted(hidden_ids) if len(x) >= 2)[:400]
+        if id_alt:
+            for im in re.finditer(rf"""id\s*=\s*(?:"(?:{id_alt})"|'(?:{id_alt})')""", html, re.IGNORECASE):
+                lt = html.rfind("<", max(0, im.start() - 300), im.start())
+                gt = html.find(">", im.end(), min(len(html), im.end() + 300))
+                if lt >= 0 and gt > lt:
+                    tm = re.match(r"<(div|span|p|section|aside|li|article|small|font|a|label)\b", html[lt : gt + 1], re.IGNORECASE)
+                    if tm:
+                        cands.append((lt, gt + 1, tm.group(1).lower(), "stylesheet hidden id", True))
+    cands.sort(key=lambda x: x[0])
+    return cands
+
+
+def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[tuple[str, str]], sheet_hidden: tuple[set[str], set[str]] | None = None) -> tuple[str, int]:
+    """Sub-50ms scan removing only hidden/obfuscated HTML blocks carrying injection cues."""
+    hidden_classes, hidden_ids = sheet_hidden or (set(), set())
+    cands = _find_fast_hidden_spans(html, hidden_classes, hidden_ids)
+    if not cands:
+        return html, 0
+    stripped = 0
+    out_parts: list[str] = []
+    pos = 0
+    n = len(html)
+    for start_idx, open_end, tag_name, reason, is_css_hidden in cands:
+        if start_idx < pos:
             continue
+        attrs_low = html[start_idx:open_end].lower()
 
         # Balance same-name tags within a bounded window so large malformed HTML stays linear.
-        tag_name = m.group(1).lower()
         tag_tok_re = re.compile(rf"<(/?){tag_name}\b[^>]*>", re.IGNORECASE)
         depth = 1
         end_idx = -1
-        scan_limit = min(n, m.end() + 20_000)
-        for tm in tag_tok_re.finditer(html, m.end(), scan_limit):
+        scan_limit = min(n, open_end + 20_000)
+        for tm in tag_tok_re.finditer(html, open_end, scan_limit):
             if tm.group(1):
                 depth -= 1
                 if depth == 0:
@@ -619,11 +619,9 @@ def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[
             elif not tm.group(0).endswith("/>"):
                 depth += 1
         if end_idx < 0:
-            out_parts.append(html[pos : m.end()])
-            pos = m.end()
             continue
 
-        inner_text = _strip_zero_width(_FAST_TAG_STRIP_RE.sub(" ", html[m.end() : end_idx])).strip()
+        inner_text = _strip_zero_width(_FAST_TAG_STRIP_RE.sub(" ", html[open_end:end_idx])).strip()
         cue = _has_injection_cue(inner_text, include_hidden_extra=True) if inner_text else None
         if cue:
             stripped += 1
@@ -633,17 +631,18 @@ def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[
                 else "Stripped hidden/aria-hidden element containing prompt-injection directive."
             )
             _add_warning(warnings, seen, "injection", detail)
-            out_parts.append(html[pos : m.start()])
+            out_parts.append(html[pos:start_idx])
             pos = end_idx
             continue
         if is_css_hidden and len(inner_text) >= 40 and ("font-size:0" in attrs_low.replace(" ", "") or "font-size:1px" in attrs_low.replace(" ", "")):
             stripped += 1
             _add_warning(warnings, seen, "injection", f"Stripped obfuscated hidden text ({reason}).")
-            out_parts.append(html[pos : m.start()])
+            out_parts.append(html[pos:start_idx])
             pos = end_idx
             continue
-        out_parts.append(html[pos : m.end()])
-        pos = m.end()
+    if stripped == 0:
+        return html, 0
+    out_parts.append(html[pos:])
     return "".join(out_parts), stripped
 
 
