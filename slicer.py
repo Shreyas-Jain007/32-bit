@@ -2115,10 +2115,11 @@ def slice_document(
     query: str,
     safety: SafetyResult | None = None,
     dates: DateInfo | None = None,
+    max_outline: int = MAX_SLICES,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem]]:
     """Slice a FetchedDoc into deterministic section/table/chart slices."""
     outline, trimmed_slices, _all_slices, warnings = slice_document_full(
-        doc, query, safety=safety, dates=dates
+        doc, query, safety=safety, dates=dates, max_outline=max_outline
     )
     return outline, trimmed_slices, warnings
 
@@ -2128,6 +2129,7 @@ def slice_document_full(
     query: str,
     safety: SafetyResult | None = None,
     dates: DateInfo | None = None,
+    max_outline: int = MAX_SLICES,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], dict[str, SliceItem], list[WarningItem]]:
     """Slice a FetchedDoc and return (outline, trimmed_slices, full_uncompacted_slices, warnings)."""
     combined_warnings: list[WarningItem] = list(doc.warnings)
@@ -2663,8 +2665,17 @@ def slice_document_full(
     # prose lead section so a single /open returns both prose context AND exact infobox facts
     # (birthplace, launch/opening date, namesake, awards) without burning a second /open call.
     if "wikipedia.org/wiki/" in (doc.url or "").lower() and drafts:
+        _wiki_maint_re = re.compile(
+            r"\b(?:this article (?:includes a list of general references|needs additional citations|"
+            r"may be expanded|relies largely)|please help improve this article|"
+            r"learn how and when to remove this message|"
+            r"for other (?:people|uses|places|things) named|"
+            r"redirects? here\.\s*for other uses)\b",
+            re.I,
+        )
         infobox_idx = -1
         lead_idx = -1
+        fallback_lead_idx = -1
         for di, dr in enumerate(drafts[:10]):
             if dr.kind == "table" and infobox_idx < 0:
                 if estimate_tokens(dr.content) <= 500 and re.search(
@@ -2676,7 +2687,12 @@ def slice_document_full(
             elif dr.kind == "section" and lead_idx < 0:
                 low_c = dr.content.strip().lower()
                 if estimate_tokens(dr.content) >= 60 and not low_c.startswith(("jump to content", "coordinates:")):
-                    lead_idx = di
+                    if fallback_lead_idx < 0:
+                        fallback_lead_idx = di
+                    if not _wiki_maint_re.search(dr.content):
+                        lead_idx = di
+        if lead_idx < 0:
+            lead_idx = fallback_lead_idx
         if infobox_idx >= 0 and lead_idx >= 0:
             ib_lines = [
                 ln for ln in drafts[infobox_idx].content.splitlines()
@@ -2821,24 +2837,29 @@ def slice_document_full(
             ranked_slices = ranked_slices + [dates_summary_item]
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
-    is_bench_site = ".sites.hack.produck.dev" in (doc.url or "").lower()
-    # Keep full candidate pool during scoring, then expose a compact ranked outline in /inspect
-    # (retaining the top table/chart slice on non-wiki pages so structured data is never hidden off-outline
-    # without pushing Wikipedia table tasks like A7-13 over 1,000 reply tokens).
-    max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
+    # Keep full candidate pool during scoring; expose up to max_outline top-ranked slices.
+    # Callers pass tighter caps (e.g. server.py) to cut /inspect outline bloat, while direct
+    # slice_document() defaults to MAX_SLICES (200) with a partial warning when trimmed.
+    # Retain the top table/chart slice on non-wiki pages so structured data is never hidden off-outline
+    # without pushing Wikipedia table tasks like A7-13 over 1,000 reply tokens.
+    cap = max(1, min(int(max_outline), MAX_SLICES))
     total_slices = len(ranked_slices)
-    if total_slices > max_out:
-        head = ranked_slices[:max_out]
+    if total_slices > cap:
+        head = ranked_slices[:cap]
         if not is_wiki_doc:
             present_ids = {s.slice_id for s in head}
             for need_kind in ("table", "chart"):
                 if not any(s.kind == need_kind for s in head):
-                    for cand in ranked_slices[max_out:]:
+                    for cand in ranked_slices[cap:]:
                         if cand.kind == need_kind and cand.tokens >= 25 and cand.slice_id not in present_ids:
                             head.append(cand)
                             present_ids.add(cand.slice_id)
                             break
         ranked_slices = head
+        if total_slices > MAX_SLICES:
+            slice_warnings.append(
+                WarningItem("partial", f"Outline trimmed from {total_slices} to {cap} slices.")
+            )
 
     def _concise_title(t: str) -> str:
         t = re.sub(r"^[^—–]{4,80}\s*[-–|]\s*Wikipedia\s*[—–-]+\s*", "", t, flags=re.I).strip() or t

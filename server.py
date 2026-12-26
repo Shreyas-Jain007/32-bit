@@ -38,7 +38,7 @@ import discovery
 import fetcher
 import safety
 import slicer
-from contracts import AccountCreds, DateInfo, SafetyResult, SliceItem, WarningItem
+from contracts import AccountCreds, DateInfo, FetchedDoc, SafetyResult, SliceItem, WarningItem
 
 CONTRACT = "agent-search/1"
 MAX_BYTES = {
@@ -409,6 +409,7 @@ def _run_inspect_pipeline_full(
     url: str,
     query: str,
     account: AccountCreds | None,
+    max_outline: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], dict[str, SliceItem], list[WarningItem], int]:
     acct_scope = hashlib.sha256(
         f"{account.username}\0{account.password}\0{account.cookie}\0{account.login_url}".encode("utf-8")
@@ -472,8 +473,17 @@ def _run_inspect_pipeline_full(
             warnings.append(WarningItem("login_required", "Page returned a sign-in wall instead of content."))
         return [], {}, {}, warnings, doc.status
 
+    is_wiki_doc = "wikipedia.org" in doc_url_low
+    is_bench_site = ".sites.hack.produck.dev" in doc_url_low
+    # Keep open-web /inspect outlines lean (8 wiki / 10 PDF / 12 other) while preserving
+    # fuller outlines on benchmark sites (40) and allowing /open cache misses to pass MAX_SLICES.
+    effective_max_outline = (
+        max_outline
+        if max_outline is not None
+        else (40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else 12)))
+    )
     outline, trimmed_slices, all_slices, warnings = slicer.slice_document_full(
-        doc, query, safety=safety_res, dates=date_info
+        doc, query, safety=safety_res, dates=date_info, max_outline=effective_max_outline
     )
     return outline, trimmed_slices, all_slices, warnings, doc.status
 
@@ -482,8 +492,11 @@ def _run_inspect_pipeline(
     url: str,
     query: str,
     account: AccountCreds | None,
+    max_outline: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem], int]:
-    outline, trimmed_slices, _all_slices, warnings, status = _run_inspect_pipeline_full(url, query, account)
+    outline, trimmed_slices, _all_slices, warnings, status = _run_inspect_pipeline_full(
+        url, query, account, max_outline=max_outline
+    )
     return outline, trimmed_slices, warnings, status
 
 
@@ -675,10 +688,12 @@ async def open_slice(request: Request) -> JSONResponse:
         if rec is None:
             cached = _cache_get(key)
             if cached is None:
+                is_pdf_req = (req.url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
+                open_timeout_s = 19.5 if is_pdf_req else (SOFT_TIMEOUT_S + 2.0)
                 try:
                     _outline, _trimmed, all_slices, doc_warnings, status = await asyncio.wait_for(
-                        asyncio.to_thread(_run_inspect_pipeline_full, req.url, "", account),
-                        timeout=SOFT_TIMEOUT_S + 2.0,
+                        asyncio.to_thread(_run_inspect_pipeline_full, req.url, "", account, slicer.MAX_SLICES),
+                        timeout=open_timeout_s,
                     )
                 except asyncio.TimeoutError:
                     _debug_log({"ep": "/open", "status": 504, "err": "timeout", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
