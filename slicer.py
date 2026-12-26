@@ -2484,14 +2484,14 @@ def slice_document_full(
                         if len(sc) < 20 or len(sc) > 220:
                             continue
                         if re.search(
-                            r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+|ieee\s+754|binary\s+digits|\b(?:24|53)\s*(?:bits?|binary)|precision\s+(?:1\s+to\s+24|25\s+to\s+53))",
+                            r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+|ieee\s+754|binary\s+digits|\b(?:24|53)\s*(?:bits?|binary)|precision\s+(?:1\s+to\s+24|25\s+to\s+53)|float\(\d+\)|storage\s+requirement\b.*bytes?)",
                             sc,
                             re.I,
                         ):
                             sk = sc.lower()[:55]
                             if sk not in seen_s and sc not in d0.content:
                                 st = estimate_tokens(sc)
-                                if cur_toks + st <= 760:
+                                if cur_toks + st <= 820:
                                     seen_s.add(sk)
                                     extra_sents.append(sc)
                                     cur_toks += st
