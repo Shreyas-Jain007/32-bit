@@ -408,7 +408,7 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
                                 _sec_throttle()
                                 r_check = client.get(r_url)
                                 r_low = r_check.text.lower() if r_check.status_code == 200 else ""
-                                if r_check.status_code == 200 and not any(k in r_low for k in ("inventories", "inventory")):
+                                if r_check.status_code == 200 and "inventories" not in r_low:
                                     use_primary = True
                             except Exception:
                                 pass
