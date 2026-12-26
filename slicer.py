@@ -2016,8 +2016,9 @@ def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
     """Keep header + separator + verbatim matching entity rows when a large non-financial table has >10 data rows."""
     if not query or "|" not in content:
         return content
-    # Never drop line items from SEC financial statements (need full statement context).
-    if "sec.gov/archives/edgar/" in (url or "").lower():
+    # Never drop line items from SEC financial statements or pricing/merged multi-tables.
+    url_low_c = (url or "").lower()
+    if "sec.gov/archives/edgar/" in url_low_c or "/pricing" in url_low_c or content.startswith("### "):
         return content
     if re.search(r"\$\s*in\s+(?:millions|thousands|billions)|consolidated\s+balance\s+sheets?|statements?\s+of\s+financial\s+position", content[:240], re.I):
         return content
@@ -2522,37 +2523,28 @@ def slice_document_full(
                     extra_warnings=(drafts[iso_i].extra_warnings or []) + (drafts[gap_i].extra_warnings or []) or None,
                 )
 
-    # 3. On pricing pages, merge adjacent primary product billing-model tables (e.g. "Services (Instance-based)" + "Services (Requests-based)")
+    # 3. On pricing pages, merge primary product billing-model tables (e.g. "Services (Instance-based)" + "Services (Requests-based)")
     #    when combined <= 650t so a single /open covers both primary billing modes.
     if "/pricing" in url_low_all and len(drafts) >= 2:
-        pr_tbl_merged: list[_DraftSlice] = []
-        pi = 0
-        while pi < len(drafts):
-            d0 = drafts[pi]
-            if (
-                pi + 1 < len(drafts)
-                and d0.kind == "table"
-                and drafts[pi + 1].kind == "table"
-                and not d0.explicit_id
-                and not drafts[pi + 1].explicit_id
-                and "services (" in d0.title.lower()
-                and "services (" in drafts[pi + 1].title.lower()
-                and estimate_tokens(d0.content) + estimate_tokens(drafts[pi + 1].content) <= 650
-            ):
-                pr_tbl_merged.append(
-                    _DraftSlice(
-                        kind="table",
-                        title=clip_text("Services pricing (Instance-based & Requests-based)", MAX_TITLE_CHARS),
-                        content=f"### {d0.title}\n{d0.content}\n\n### {drafts[pi + 1].title}\n{drafts[pi + 1].content}",
-                        trust_zone=d0.trust_zone,
-                        extra_warnings=(d0.extra_warnings or []) + (drafts[pi + 1].extra_warnings or []) or None,
-                    )
+        inst_i = -1
+        req_i = -1
+        for di, dr in enumerate(drafts):
+            if dr.kind == "table" and not dr.explicit_id:
+                dtl = dr.title.lower()
+                if inst_i < 0 and "services (" in dtl and "instance-based" in dtl:
+                    inst_i = di
+                elif req_i < 0 and "services (" in dtl and "request" in dtl:
+                    req_i = di
+        if inst_i >= 0 and req_i >= 0 and inst_i != req_i:
+            comb_pr = estimate_tokens(drafts[inst_i].content) + estimate_tokens(drafts[req_i].content)
+            if comb_pr <= 650:
+                drafts[inst_i] = _DraftSlice(
+                    kind="table",
+                    title=clip_text("Services pricing (Instance-based & Requests-based)", MAX_TITLE_CHARS),
+                    content=f"### {drafts[inst_i].title}\n{drafts[inst_i].content}\n\n### {drafts[req_i].title}\n{drafts[req_i].content}",
+                    trust_zone=drafts[inst_i].trust_zone,
+                    extra_warnings=(drafts[inst_i].extra_warnings or []) + (drafts[req_i].extra_warnings or []) or None,
                 )
-                pi += 2
-                continue
-            pr_tbl_merged.append(d0)
-            pi += 1
-        drafts = pr_tbl_merged
 
     # 4. On multi-part pricing overview pages ("... (part 1/N)"), append unique verbatim unit-rate & free-tier
     #    statements from later parts (capped <= 820t) so one /open includes actual unit rates alongside the model overview.
@@ -2574,9 +2566,11 @@ def slice_document_full(
                         sc,
                         re.I,
                     ):
-                        # Trim worked-example prefix if present so only the verbatim rate clause is appended.
-                        m_rate = re.search(r"((?:The\s+)?(?:monthly\s+(?:compute|request)|active\s+vCPU|Provisioned\s+Concurrency)\s+price\s+is\s+\$[^.\n]+|\d+\s+MB\s+of\s+ephemeral\s+storage[^.\n]+)", sc, re.I)
-                        snip = m_rate.group(1).strip() if m_rate else sc
+                        # Trim worked-example prefix if present so only the verbatim rate clause (preserving decimal prices!) is appended.
+                        m_rate = re.search(r"((?:The\s+)?(?:monthly\s+(?:compute|request)|active\s+vCPU|Provisioned\s+Concurrency)\s+price\s+is\s+\$[\d.,]+(?:(?:\s*(?:per|for|and)\s+[^.\n]+)+)?|\d+\s+MB\s+of\s+ephemeral\s+storage[^.\n]+)", sc, re.I)
+                        snip = m_rate.group(1).strip().rstrip(".,;") if m_rate else sc
+                        if len(snip) < 20 or snip.endswith("$0"):
+                            snip = sc
                         sk = snip.lower()[:48]
                         if sk not in seen_r and snip not in drafts[p1_idx].content:
                             st = estimate_tokens(snip)
