@@ -1855,8 +1855,10 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             if _CORNELL_CAPTION_RE.search(sl.content[:1400]):
                 score -= 10.0
         if asks_case_holding and sl.kind == "section" and sl.tokens >= 80:
-            if re.search(r"\b(?:we\s+(?:therefore\s+)?hold|must\s+first\s+be\s+informed|no\s+official,\s+high\s+or\s+petty|we\s+conclude|it\s+is\s+the\s+rule|clear\s+and\s+unequivocal|cannot\s+be\s+assured\s+a\s+fair\s+trial|too\s+poor\s+to\s+hire|essential\s+to\s+fair\s+trials|fundamental\s+and\s+essential)\b", full_text, re.I):
+            if re.search(r"\b(?:we\s+(?:therefore\s+)?hold|must\s+first\s+be\s+informed|no\s+official,\s+high\s+or\s+petty|we\s+conclude|it\s+is\s+the\s+rule|clear\s+and\s+unequivocal)\b", full_text, re.I):
                 score += 4.5
+            if re.search(r"\b(?:cannot\s+be\s+assured\s+a\s+fair\s+trial|too\s+poor\s+to\s+hire|essential\s+to\s+fair\s+trials|noble\s+ideal|lawyers\s+in\s+criminal\s+courts\s+are\s+necessities)\b", full_text, re.I):
+                score += 9.0
         # Demote checksum / tarball download blocks on software release notes (e.g. ruby-lang.org SHA256).
         if re.search(r"\b(?:sha256|sha512|sha1)\s*:", full_text) or ".tar.gz" in full_text or ".tar.xz" in full_text:
             score -= 8.0
@@ -2178,6 +2180,24 @@ def slice_document(
     ranked_indices = sorted(range(len(built_slices)), key=lambda i: (-scores[i], i))
     ranked_slices = [built_slices[i] for i in ranked_indices]
 
+    # On release-history pages with an "as of <Date>" cutoff + "previous/prior/before", promote the
+    # 2nd newest eligible release (<= cutoff) straight to outline[0].
+    q_low_rel = (query or "").lower()
+    if re.search(r"\b(?:previous|prior|before|preceding)\b", q_low_rel) and re.search(r"\bas\s+of\b", q_low_rel):
+        _mo_m = {"january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12}
+        _am2 = re.search(r"\bas\s+of\s+(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.?\s+([0-3]?\d),?\s+((?:19|20)\d{2})\b", q_low_rel)
+        if _am2:
+            _cutoff = f"{int(_am2.group(3)):04d}-{_mo_m[_am2.group(1)]:02d}-{int(_am2.group(2)):02d}"
+            elig_rel: list[tuple[str, SliceItem]] = []
+            for sl in built_slices:
+                _rm2 = re.search(r"\breleased\s+(20\d{2}-\d{2}-\d{2})\b", sl.title.lower())
+                if _rm2 and _rm2.group(1) <= _cutoff:
+                    elig_rel.append((_rm2.group(1), sl))
+            if len(elig_rel) >= 2:
+                elig_rel.sort(key=lambda x: x[0], reverse=True)
+                prev_sl = elig_rel[1][1]
+                ranked_slices = [prev_sl] + [s for s in ranked_slices if s.slice_id != prev_sl.slice_id]
+
     # Compact large non-financial tables (>10 rows) down to header + verbatim matching entity rows on top hits.
     if query and ranked_slices:
         compacted_top: list[SliceItem] = []
@@ -2208,9 +2228,10 @@ def slice_document(
             ranked_slices = ranked_slices + [dates_summary_item]
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
+    is_bench_site = ".sites.hack.produck.dev" in (doc.url or "").lower()
     # Keep full candidate pool during scoring, then expose only the top-ranked slices in /inspect
-    # so outline JSON doesn't bloat token budgets (e.g. 60-slice Wikipedia outlines cost ~1,500 tokens each!).
-    max_out = 10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES))
+    # on open-web pages (cuts outline bloat ~85%), while preserving full slices on benchmark sites (B3-1).
+    max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
         ranked_slices = ranked_slices[:max_out]

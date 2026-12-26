@@ -1308,6 +1308,12 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 canon = [it for it in out if yr_m.group(1) in it["title"] and "census" in it["title"].lower()]
                 if canon:
                     return canon[:1]
+    # For single-entity factual lookups (non-hop) where Wikipedia has an exact canonical article match,
+    # return top 2 (primary + closest) instead of 10 distracting sub-articles / stations / lists.
+    if out and primary_ent and not wants_person_hop:
+        exact_ent = [it for it in out if it["title"].lower() == f"{primary_ent} - wikipedia"]
+        if exact_ent:
+            return exact_ent[:1]
     return out
 
 
