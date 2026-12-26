@@ -1846,7 +1846,7 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score += 4.5
             if re.search(r"\b(?:born|founded|dedicated|established|designed\s+by|named\s+(?:after|for))\b", full_text, re.I) and re.search(r"\b(?:1[5-9]\d{2}|20\d{2})\b", full_text):
                 score += 4.0
-            if any(k in q_unique for k in ("birth", "born")) and ("| born |" in full_text or re.search(r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:1[5-9]\d{2}|20\d{2})\b", full_text, re.I) or re.search(r"\(\s*(?:[a-z]+\s+\d{1,2},?\s+|\d{1,2}\s+[a-z]+\s+)?(?:1[5-9]\d{2}|20\d{2})\s*[–—-]", full_text, re.I)):
+            if any(k in q_unique for k in ("birth", "born", "daughter", "laureate", "co-laureate")) and ("| born |" in full_text or re.search(r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:1[5-9]\d{2}|20\d{2})\b", full_text, re.I) or re.search(r"\(\s*(?:[a-z]+\s+\d{1,2},?\s+|\d{1,2}\s+[a-z]+\s+)?(?:1[5-9]\d{2}|20\d{2})\s*[–—-]", full_text, re.I)):
                 score += 12.0
                 if "| born |" in full_text:
                     score += 8.0

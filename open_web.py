@@ -905,6 +905,9 @@ def _score_wiki_link(
                 rel_hit = True
                 break
 
+    # Demote generic architectural-style/era pages (e.g. "French Baroque architecture") unless the query asks for a style/era.
+    if t_low.endswith(" architecture") and not any(w in query_low for w in ("baroque", "gothic", "renaissance", "modernism", "neoclassical", "style", "movement")):
+        score -= 8.0
     if t_low in _GENERIC_TYPE_TITLES:
         score -= 4.0
 
