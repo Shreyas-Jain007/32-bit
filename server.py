@@ -122,6 +122,11 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=48, thread_name_prefix="agent-search")
     loop.set_default_executor(executor)
+    # Pre-warm dateparser regex compilation once at startup to avoid ~4-5s GIL stall on first concurrent /inspect.
+    try:
+        dates.extract_dates("<html><head><meta property='og:updated_time' content='2026-01-01'></head></html>", "https://example.com/")
+    except Exception:
+        pass
     try:
         yield
     finally:
@@ -365,17 +370,24 @@ def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
 
 
 def _large_html_dates_sample(raw_html: str, cleaned_html: str) -> str:
-    """Keep <head>, JSON-LD, and footer modification notice so large HTML avoids pulling random body years."""
+    """Extract only <head> meta/time tags, compact JSON-LD, and <footer> text so dates.py runs in <10ms."""
     parts: list[str] = []
-    head_m = re.search(r"<head\b[^>]*>[\s\S]{0,40000}?</head>", cleaned_html, re.IGNORECASE)
+    head_m = re.search(r"<head\b[^>]*>([\s\S]{0,40000}?)</head>", cleaned_html, re.IGNORECASE)
     if head_m:
-        parts.append(head_m.group(0))
+        head_clean = re.sub(r"<(script|style)\b[^>]*>[\s\S]*?</\1\s*>", "", head_m.group(1), flags=re.IGNORECASE)
+        meta_tags = re.findall(r"<(?:meta|time)\b[^>]{0,300}>", head_clean, re.IGNORECASE)
+        if meta_tags:
+            parts.append("<head>" + "\n".join(meta_tags[:40]) + "</head>")
     ld_blocks = _LD_JSON_SCRIPT_RE.findall(raw_html[:150_000])
-    if ld_blocks:
-        parts.extend(ld_blocks)
-    foot_m = re.search(r"<footer\b[^>]*>[\s\S]{0,12000}?</footer>", cleaned_html, re.IGNORECASE)
+    for blk in ld_blocks[:4]:
+        if len(blk) <= 6_000:
+            parts.append(blk)
+    foot_m = re.search(r"<footer\b[^>]*>([\s\S]{0,12000}?)</footer>", cleaned_html, re.IGNORECASE)
     if foot_m:
-        parts.append(foot_m.group(0))
+        foot_txt = re.sub(r"<[^>]+>", " ", foot_m.group(1))
+        foot_txt = " ".join(foot_txt.split())[:1_500]
+        if foot_txt:
+            parts.append(f"<footer>{foot_txt}</footer>")
     return "\n".join(parts)
 
 

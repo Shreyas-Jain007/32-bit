@@ -537,22 +537,40 @@ _FAST_HIDDEN_STYLE_ATTR_RE = re.compile(
     r"(?:text-indent|left|top)\s*:\s*-\d{3,}(?:\.\d+)?(?:px|pt|em|rem)",
     re.IGNORECASE,
 )
-_FAST_OPEN_HIDDEN_TAG_RE = re.compile(
-    r"<(div|span|p|section|aside|li|article|small|font|a|label)\b([^>]*)>",
+_FAST_CANDIDATE_HIDDEN_TAG_RE = re.compile(
+    r"<(div|span|p|section|aside|li|article|small|font|a|label)\b([^>]*(?:\bstyle\s*=|\bhidden\b|aria-hidden\s*=|\bclass\s*=|\bid\s*=)[^>]*)>",
+    re.IGNORECASE,
+)
+_FAST_DIRECT_HIDDEN_ATTR_RE = re.compile(
+    r"<(div|span|p|section|aside|li|article|small|font|a|label)\b([^>]*(?:\bstyle\s*=\s*(?:\"[^\"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|text-indent\s*:\s*-|left\s*:\s*-|top\s*:\s*-)|'[^']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|text-indent\s*:\s*-|left\s*:\s*-|top\s*:\s*-))|\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*[\"']?true)[^>]*)>",
     re.IGNORECASE,
 )
 _FAST_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
 def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[tuple[str, str]], sheet_hidden: tuple[set[str], set[str]] | None = None) -> tuple[str, int]:
-    """Linear-time removal of hidden/obfuscated HTML blocks carrying injection cues."""
+    """Sub-50ms scan removing only hidden/obfuscated HTML blocks carrying injection cues."""
     hidden_classes, hidden_ids = sheet_hidden or (set(), set())
     stripped = 0
     out_parts: list[str] = []
     pos = 0
     n = len(html)
+    # When stylesheet rules define hidden classes/IDs, build a targeted regex; otherwise jump ONLY to inline/attr hidden tags.
+    if hidden_classes or hidden_ids:
+        sel_tokens = [re.escape(x) for x in sorted(hidden_classes | hidden_ids) if len(x) >= 2][:40]
+        if sel_tokens:
+            cls_alt = "|".join(sel_tokens)
+            # Match strictly inside quoted style/class/id attributes (never backtrack over large data-mw JSON attrs).
+            pat = re.compile(
+                rf"<(div|span|p|section|aside|li|article|small|font|a|label)\b(?=(?:[^<>]|\n){{0,400}}?(?:\bclass\s*=\s*[\"'][^\"']*\b(?:{cls_alt})\b|\bid\s*=\s*[\"'](?:{cls_alt})[\"']|\bstyle\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|(?:text-indent|left|top)\s*:\s*-\d{{3,}})|\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*[\"']?true))([^<>]*)>",
+                re.IGNORECASE,
+            )
+        else:
+            pat = _FAST_DIRECT_HIDDEN_ATTR_RE
+    else:
+        pat = _FAST_DIRECT_HIDDEN_ATTR_RE
     while pos < n:
-        m = _FAST_OPEN_HIDDEN_TAG_RE.search(html, pos)
+        m = pat.search(html, pos)
         if not m:
             out_parts.append(html[pos:])
             break

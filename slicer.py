@@ -1886,10 +1886,10 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             if re.search(r"\b(isolates?|sandbox|memory\s+outside)\b", full_text, re.I):
                 score += 6.0
         if ("patch gap" in tl_low or "v8 bugs" in tl_low or "patch sla" in tl_low) and (
-            any(k in q_unique for k in ("security", "v8", "patch", "sla", "gap", "zero", "cve", "vulnerabilit", "vulnerability", "isolation", "sandbox"))
+            any(k in q_unique for k in ("security", "v8", "patch", "sla", "gap", "zero", "cve", "vulnerabilit", "vulnerability", "isolation", "sandbox", "workers", "paid", "plan"))
             or re.search(r"\bpatch\s+gap\b|\bunder\s+\d+\s+hours\b", full_text, re.I)
         ):
-            score += 6.0
+            score += 9.5
         if sl.title.strip().lower() == "case metadata":
             # Prefer substantive judicial opinion passages over the citation header when query states a proposition.
             if len(q_unique) >= 6:
@@ -1933,6 +1933,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         if sl.kind == "table" and any(k in q_unique for k in ("table", "storage", "size", "range", "deprecated", "deprecation", "modules", "numeric", "real", "double", "precision")):
             if re.search(r"\b(?:storage\s+size|deprecated|module|double\s+precision|smallint|bigint|numeric)\b", full_text, re.I):
                 score += 12.0
+        if sl.kind == "section" and any(k in q_unique for k in ("precision", "range", "scale", "floating", "real", "double")):
+            if re.search(r"\b(?:maximum\s+precision|1e-\d+|range\s+of\s+around)\b", full_text, re.I):
+                score += 4.0
         if asks_case_holding and sl.slice_id in ("sec-001", "sec-002", "sec-003"):
             if _CORNELL_CAPTION_RE.search(sl.content[:1400]):
                 score -= 10.0
