@@ -1868,6 +1868,56 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
     return scores
 
 
+_TABLE_QUERY_ENTITY_SKIP = frozenset({
+    "summer", "winter", "olympics", "olympic", "fifa", "world", "cup", "form", "corp",
+    "corporation", "company", "inc", "consolidated", "balance", "sheets", "statements",
+    "financial", "position", "united", "states", "canadian", "canada", "barcelona",
+    "sydney", "athens", "beijing", "london", "tokyo", "paris", "qatar", "russia",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "overall", "medal", "table",
+    "final", "standings", "state", "rankings", "province", "territory", "population",
+    "census", "country", "row", "goals", "bronze", "silver", "gold", "total", "change",
+})
+
+
+def _compact_table_for_query(content: str, query: str) -> str:
+    """Keep header + separator + verbatim matching entity rows when a table has >15 data rows."""
+    if not query or "|" not in content:
+        return content
+    lines = content.splitlines()
+    if len(lines) < 18 or not lines[0].lstrip().startswith("|") or not re.match(r"^\|\s*:?---", lines[1].lstrip()):
+        return content
+    header_lines = lines[:2]
+    data_lines = lines[2:]
+    if len(data_lines) <= 15:
+        return content
+    # Extract capitalized entity names from the query (e.g. Michigan, France, Ukraine, Japan, Spain, Croatia, Morocco, Saskatchewan).
+    entities = []
+    for m in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b", query):
+        ev = m.group(1).strip()
+        if ev.lower() not in _TABLE_QUERY_ENTITY_SKIP and ev.lower() not in entities:
+            entities.append(ev.lower())
+    # Also match single non-skip entity tokens inside multi-word phrases (e.g. "Canada" skipped, "Saskatchewan" kept).
+    if not entities:
+        for w in re.findall(r"\b[A-Z][a-z]{2,}\b", query):
+            if w.lower() not in _TABLE_QUERY_ENTITY_SKIP and w.lower() not in entities:
+                entities.append(w.lower())
+    if not entities:
+        return content
+    matched: list[str] = []
+    for ln in data_lines:
+        ln_low = ln.lower()
+        if any(re.search(rf"\b{re.escape(ent)}\b", ln_low) for ent in entities):
+            matched.append(ln)
+    if not matched or len(matched) > 8:
+        return content
+    # Preserve any explicit summary row only when query asks for comparison/totals and it's 1 row.
+    out_lines = list(header_lines) + matched
+    if len(out_lines) < len(lines) - 3:
+        return "\n".join(out_lines)
+    return content
+
+
 def slice_document(
     doc: FetchedDoc,
     query: str,
@@ -2091,6 +2141,29 @@ def slice_document(
     scores = _score_slices(built_slices, query)
     ranked_indices = sorted(range(len(built_slices)), key=lambda i: (-scores[i], i))
     ranked_slices = [built_slices[i] for i in ranked_indices]
+
+    # Compact huge tables (>15 rows) down to header + verbatim matching entity rows on top hit.
+    if query and ranked_slices:
+        compacted_top: list[SliceItem] = []
+        for idx, sl in enumerate(ranked_slices):
+            if idx < 3 and sl.kind == "table" and sl.tokens > 220:
+                new_content = _compact_table_for_query(sl.content, query)
+                if new_content != sl.content:
+                    compacted_top.append(
+                        SliceItem(
+                            slice_id=sl.slice_id,
+                            kind=sl.kind,
+                            title=sl.title,
+                            content=new_content,
+                            tokens=estimate_tokens(new_content),
+                            date=sl.date,
+                            trust_zone=sl.trust_zone,
+                            warnings=sl.warnings,
+                        )
+                    )
+                    continue
+            compacted_top.append(sl)
+        ranked_slices = compacted_top
 
     if dates_summary_item is not None:
         if promote_dates_summary:

@@ -348,11 +348,16 @@ def _run_inspect_pipeline(
     safety_res: SafetyResult | None = None
     date_info: DateInfo | None = None
 
+    doc_url_low = (doc.url or "").lower()
     is_large_sec_filing = (
-        "sec.gov/archives/edgar/data/" in (doc.url or "").lower()
+        "sec.gov/archives/edgar/data/" in doc_url_low
         and len(doc.html or "") > 500_000
     )
-    if doc.html and not is_large_sec_filing and not _is_binary_pdf(doc.content_type, doc.body_bytes) and not _is_pure_json(doc.content_type, doc.html):
+    is_large_reference_html = (
+        ("wikipedia.org/" in doc_url_low or "law.cornell.edu/" in doc_url_low)
+        and len(doc.html or "") > 100_000
+    )
+    if doc.html and not is_large_sec_filing and not is_large_reference_html and not _is_binary_pdf(doc.content_type, doc.body_bytes) and not _is_pure_json(doc.content_type, doc.html):
         safety_res = safety.analyze_and_clean(doc.html, doc.url)
         date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
 

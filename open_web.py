@@ -535,6 +535,8 @@ def _load_sqlite_minor_releases(client: httpx.Client) -> list[tuple[str, str]]:
 
 def _resolve_official_release_url(client: httpx.Client, slug: str, cyc: str, rdate_s: str, raw_link: str) -> tuple[str, str]:
     """Return verified official upstream (url, exact_date_iso) for a software cycle when available."""
+    if slug == "go":
+        return (f"https://go.dev/doc/devel/release", rdate_s)
     if slug == "django" and cyc:
         return (f"https://docs.djangoproject.com/en/{cyc}/releases/{cyc}/", rdate_s)
     if raw_link and "__LATEST__" not in raw_link:

@@ -390,23 +390,26 @@ def _fallback_htmldate(html: str, url: str, *, original: bool) -> str | None:
         return None
 
 
+_BLOCK_TAG_SET = frozenset(_BLOCK_TAGS + ("div",))
+
+
 def _extract_sentences(soup: BeautifulSoup) -> list[str]:
-    clone = _make_soup(str(soup))
-    for tag in clone.find_all(("script", "style", "noscript", "template")):
+    # Mutate parsed soup directly (eliminates expensive serialize + re-parse clone).
+    for tag in soup.find_all(("script", "style", "noscript", "template")):
         tag.decompose()
-    for comment in clone.find_all(string=lambda s: isinstance(s, Comment)):
+    for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
-    for tag in list(clone.find_all(True)):
+    for tag in list(soup.find_all(True)):
         if tag.parent is not None and _is_hidden_or_untrusted(tag):
             tag.decompose()
 
-    root = clone.body if clone.body is not None else clone
+    root = soup.body if soup.body is not None else soup
     sentences: list[str] = []
     seen_blocks: set[str] = set()
 
-    for block in root.find_all(_BLOCK_TAGS + ("div",)):
-        # Skip wrapper blocks that contain other block elements we'll visit directly.
-        if block.find(_BLOCK_TAGS + ("div",)):
+    for block in root.find_all(_BLOCK_TAG_SET):
+        # O(children) leaf-block check instead of O(subtree) block.find(...).
+        if any(isinstance(c, Tag) and c.name in _BLOCK_TAG_SET for c in block.children):
             continue
         text = " ".join(block.get_text(" ", strip=True).split())
         if not text or text in seen_blocks:
@@ -466,14 +469,15 @@ def extract_dates(
     published = ld_pub or meta_pub or time_pub
     updated = ld_upd or meta_upd or time_upd
 
-    # 2. htmldate fallback only when structured metadata missed published/updated.
-    if published is None:
-        published = _fallback_htmldate(html, url, original=True)
-    if updated is None:
-        fallback_upd = _fallback_htmldate(html, url, original=False)
-        # Avoid echoing the publication date as a separate updated date.
-        if fallback_upd and (published is None or fallback_upd > published):
-            updated = fallback_upd
+    # 2. htmldate fallback only when structured metadata missed published/updated (skip huge DOMs >200KB).
+    if len(html) <= 200_000:
+        if published is None:
+            published = _fallback_htmldate(html, url, original=True)
+        if updated is None:
+            fallback_upd = _fallback_htmldate(html, url, original=False)
+            # Avoid echoing the publication date as a separate updated date.
+            if fallback_upd and (published is None or fallback_upd > published):
+                updated = fallback_upd
 
     # 3. Temporal event scanning over visible sentences (H-FV-01).
     events_map: dict[tuple[str, DateEventKind], str] = {}
