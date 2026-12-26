@@ -1873,6 +1873,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         if any(k in q_unique for k in ("namesake", "origin", "etymology", "named")):
             if re.search(r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|bears?\s+the\s+name|origin\s+of\s+(?:the\s+)?name)\b", full_text, re.I):
                 score += 6.0
+        if any(k in q_unique for k in ("opening", "opened", "dedication", "dedicated", "launch", "launched")):
+            if re.search(r"\|\s*(?:opened|opening|dedicated|launch\s+date|launched)\s*\|", full_text, re.I):
+                score += 6.0
         if any(k in q_unique for k in ("designer", "original", "architect")) and re.search(r"\b(?:originally\s+)?designed\s+by\b", full_text, re.I):
             score += 6.0
         # For docs pricing/limits queries, boost primary Pricing / Account plan limits sections.

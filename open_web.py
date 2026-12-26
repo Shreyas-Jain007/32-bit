@@ -1606,6 +1606,9 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     wc_m = re.search(r"\b((?:19|20)\d{2})\b.*\bfifa\s+world\s+cup\b", query, re.I)
     if wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")):
         entities.insert(0, f"{wc_m.group(1)} FIFA World Cup")
+    census_m = re.search(r"\b((?:19|20)\d{2})\s+((?:[A-Z][a-z]+\s+){1,2})census\b", query)
+    if census_m:
+        entities.insert(0, f"{census_m.group(1)} {census_m.group(2).strip()} census")
     is_olympics_medals = bool(olympics_m and re.search(r"\bmedals?\b", query, re.I))
     is_wc_standings = bool(wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")))
     wants_person_hop = bool(_PERSON_HOP_RE.search(q_low))
@@ -1918,6 +1921,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     if out:
         asks_book = any(w in q_low for w in ("book", "novel", "author"))
         asks_station = any(w in q_low for w in ("station", "subway", "metro", "train"))
+        asks_park = any(w in q_low for w in ("park", "national park"))
         pruned: list[dict[str, Any]] = []
         exact_has_ent = bool(primary_ent and any(it["title"].lower() == f"{primary_ent} - wikipedia" for it in out))
         base_titles = {
@@ -1929,6 +1933,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             if not asks_book and "(book)" in tl:
                 continue
             if not asks_station and (" station" in tl and "space station" not in tl):
+                continue
+            if not asks_park and tl.endswith(" park") and any(bt != tl and len(bt) >= 6 and tl == f"{bt} park" for bt in base_titles):
                 continue
             if exact_has_ent and primary_ent and tl != primary_ent and tl.startswith(primary_ent + " ") and " in " in tl:
                 continue
@@ -1948,12 +1954,14 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             canon = [it for it in out if it["title"].lower() == f"{wc_m.group(1)} fifa world cup - wikipedia"]
             if canon:
                 return canon[:1]
-        elif is_exact_census and primary_ent:
+        elif is_exact_census:
             yr_m = re.search(r"\b((?:19|20)\d{2})\b", q_low)
             if yr_m:
                 canon = [it for it in out if yr_m.group(1) in it["title"] and "census" in it["title"].lower()]
                 if canon:
                     return canon[:1]
+            # Never fall through to exact_ent[:1] (e.g. "/wiki/Canadian") on census lookups.
+            return out[:2]
     # For single-entity factual lookups (non-hop) where Wikipedia has an exact canonical article match,
     # return top 2 (primary + closest) instead of 10 distracting sub-articles / stations / lists.
     if out and primary_ent and not wants_person_hop and not is_multihop:
