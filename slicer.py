@@ -1892,6 +1892,8 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 25.0
         if sl.tokens <= 55 and re.search(r"\boverview\s*-\s*features\s*-\s*pricing\b", full_text, re.I):
             score -= 20.0
+        if sl.kind == "section" and sl.tokens <= 15 and len(slices) >= 3 and any(other.tokens >= 120 for other in slices):
+            score -= 18.0
         if sl.kind == "table" and any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "limits", "quotas", "review")):
             if re.search(r"(?:\$\s*\d|\bgib\b|\bvcpu\b|\bfree\s+tier\b|\bmillion\s+requests?\b|\breq-?based\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
                 score += 10.0

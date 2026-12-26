@@ -1920,6 +1920,10 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         asks_station = any(w in q_low for w in ("station", "subway", "metro", "train"))
         pruned: list[dict[str, Any]] = []
         exact_has_ent = bool(primary_ent and any(it["title"].lower() == f"{primary_ent} - wikipedia" for it in out))
+        base_titles = {
+            re.sub(r"\s*[-–|]\s*wikipedia$", "", it["title"].strip(), flags=re.I).strip().lower()
+            for it in out
+        }
         for it in out:
             tl = re.sub(r"\s*[-–|]\s*wikipedia$", "", it["title"].strip(), flags=re.I).strip().lower()
             if not asks_book and "(book)" in tl:
@@ -1927,6 +1931,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             if not asks_station and (" station" in tl and "space station" not in tl):
                 continue
             if exact_has_ent and primary_ent and tl != primary_ent and tl.startswith(primary_ent + " ") and " in " in tl:
+                continue
+            if " in " in tl and any(bt != tl and len(bt) >= 6 and tl.startswith(bt + " ") for bt in base_titles):
                 continue
             pruned.append(it)
         if pruned:
