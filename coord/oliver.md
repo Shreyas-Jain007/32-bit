@@ -72,10 +72,13 @@
     - `byBlocker`: `1: 11/12`, `2: 6/6`, `3: 2/2`, `4: 1/1`, `5: 4/6`, `6: 1/1`, `7: 4/5`, `9: 1/2`, `10: 1/5`
     - Passing (31): `A1-07`, `A1-08`, `A1-11`, `A1-12`, `A1-16`, `A1-17`, `A1-19..23`, `A2-05`, `A2-08`, `A2-10`, `A2-13..15`, `A5-09`, `A5-13`, `A5-14`, `A7-06`, `A7-11..13`, `B3-1`, `B3-5`, `B4-1`, `B6-1`, `B9-1`, `H-FV-01`, `H-MH-08`.
     - Remaining (9): `A1-18` (`too_much_text`, `1212t`), `A5-07` (ACL PDF, `missing_fact`), `A5-12` (Go `wrong_order`, `712t`), `A7-08` (Starbucks — fix pushed in `2d712e7` to use primary 10-K HTML with exact `"Inventories"` / `"Total current assets"` labels), `B9-2` (Cloudflare Workers, `4091t`), `H-MH-02`, `H-MH-04`, `H-MH-07`, `H-MH-09` (`missing_fact`).
+  - **R22 (`2d712e7`): `32/40` (`1m41s`, `754t`) — SOLO `#1` (passed `DVLarpers` `31/40`!)**
+    - `A7-08` (Starbucks) flipped **PASS (`684t`)**!
+    - **5 blockers at 100%:** `B2: 6/6`, `B3: 2/2`, `B4: 1/1`, `B6: 1/1`, `B7: 5/5` (`B1: 11/12`, `B5: 4/6`, `B9: 1/2`, `B10: 1/5`).
+    - Remaining (8): `A1-18` (`too_much_text`, `1212t`), `A5-07` (ACL PDF, `1048t`), `A5-12` (Go, `699t`), `B9-2` (Cloudflare Workers, `4091t`), `H-MH-02`, `H-MH-04`, `H-MH-07`, `H-MH-09`.
 - **Offline tests at `2d712e7`:** `test_safety_dates.py`, `test_discovery.py` (`OPEN_WEB_FALLBACK=0`), `test_e2e_server.py`, `test_fetcher.py` → **51/51 OK**.
-- **In progress:** `MODE=practice` Run #22 running on `2d712e7`.
 - **Practice runs used (cumulative):** `22/50` (`28` left hard cap; `8` left under soft cap of `30`).
 - **Suggested next items for collaborator (`feat/helium`):**
   - Rebase onto `origin/feat/full-engine`.
-  - Focus on remaining 8 items after R22 confirms `A7-08`: `A5-12` (Go `wrong_order` despite `sec-011: 2025-02-11` / `sec-013: 2024-08-13`), `A1-18` (`too_much_text` at `1212t` despite `tbl-002` `225c`), `A5-07` (ACL 2025/2026 PDF `missing_fact`), `B9-2` (Cloudflare Workers missing slice/fact), and `H-MH-02/04/07/09` (note `H-MH-08` already passes; all core birth/opening years are present in opened slices).
+  - Focus on remaining 8 items: `A5-12` (Go `missing_fact`/`wrong_order`), `A1-18` (`too_much_text` at `1212t` despite `tbl-002` `225c`), `A5-07` (ACL 2025/2026 PDF `missing_fact`), `B9-2` (Cloudflare Workers missing slice/fact), and `H-MH-02/04/07/09` (note `H-MH-08` already passes; all core birth/opening years are present in opened slices).
   - Finals open **Dec 26, 2026 · 12:30 UTC / 18:00 IST** (1 non-void final run per team).
