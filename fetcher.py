@@ -14,9 +14,12 @@ Key guarantees:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
+import html as html_lib
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -58,6 +61,8 @@ BINARY_MIME_EXACT = frozenset(
     }
 )
 MAX_WATCH_ENTRIES = 256
+MAX_SHADOW_HOSTS = 20
+MAX_SHADOW_TOTAL_BYTES = 200 * 1024
 
 # Local cached Chromium binary (this host has chromium-1260, not headless_shell)
 LOCAL_CHROMIUM_PATH = Path(
@@ -153,6 +158,11 @@ def close_http_client() -> None:
         if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
             _SHARED_HTTP_CLIENT.close()
         _SHARED_HTTP_CLIENT = None
+
+
+def close_browser_worker() -> None:
+    """Shut down the persistent Playwright browser worker cleanly."""
+    _BROWSER_WORKER.stop()
 
 
 def check_page_changed(url: str, html: str) -> tuple[bool, str | None, str]:
@@ -683,6 +693,90 @@ def _expand_details_elements(page: Any) -> None:
         pass
 
 
+_SHADOW_DOM_JS = """
+({maxHosts, maxTotalBytes}) => {
+  const results = [];
+  let totalBytes = 0;
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  function serializeNode(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.textContent || '';
+    if (node.nodeType !== 1) return '';
+    if (skipTags.has(node.tagName)) return '';
+    const tag = node.tagName.toLowerCase();
+    let out = `<${tag}>`;
+    if (node.shadowRoot) {
+      for (const child of node.shadowRoot.childNodes) {
+        out += serializeNode(child);
+      }
+    }
+    for (const child of node.childNodes) {
+      out += serializeNode(child);
+    }
+    out += `</${tag}>`;
+    return out;
+  }
+
+  function walk(root, depth) {
+    if (depth > 8 || results.length >= maxHosts || totalBytes >= maxTotalBytes) return;
+    let els;
+    try {
+      els = root.querySelectorAll('*');
+    } catch (e) {
+      return;
+    }
+    for (const el of els) {
+      if (results.length >= maxHosts || totalBytes >= maxTotalBytes) break;
+      if (el.shadowRoot) {
+        const hostLabel = (el.tagName || 'widget').toLowerCase() + (el.id ? '#' + el.id : '');
+        const innerText = (el.shadowRoot.textContent || '').trim();
+        if (innerText.length >= 20) {
+          let html = '';
+          for (const child of el.shadowRoot.childNodes) {
+            html += serializeNode(child);
+          }
+          if (html && totalBytes + html.length <= maxTotalBytes) {
+            results.push({ host: hostLabel, html });
+            totalBytes += html.length;
+          }
+        }
+        walk(el.shadowRoot, depth + 1);
+      }
+    }
+  }
+
+  walk(document, 0);
+  return results;
+}
+"""
+
+
+def _collect_shadow_dom_sections(page: Any) -> list[str]:
+    """Extract readable HTML from open Shadow DOM roots (Web-Component widgets)."""
+    try:
+        items = page.evaluate(
+            _SHADOW_DOM_JS,
+            {"maxHosts": MAX_SHADOW_HOSTS, "maxTotalBytes": MAX_SHADOW_TOTAL_BYTES},
+        )
+    except Exception:
+        return []
+    sections: list[str] = []
+    for item in items or []:
+        host = html_lib.escape(str(item.get("host", "widget")), quote=True)
+        content = str(item.get("html", "")).strip()
+        if content:
+            sections.append(f'<section data-shadow-host="{host}">{content}</section>')
+    return sections
+
+
+def _inject_before_body_end(html: str, extra: str) -> str:
+    if "</body>" in html.lower():
+        idx = html.lower().rfind("</body>")
+        return html[:idx] + extra + html[idx:]
+    return html + "\n" + extra
+
+
 def _scroll_for_lazy_content(page: Any, deadline: float) -> None:
     """Bounded infinite-scroll pass (stops early if height doesn't grow)."""
     try:
@@ -703,14 +797,13 @@ def _scroll_for_lazy_content(page: Any, deadline: float) -> None:
             break
 
 
-def _fetch_playwright(
+def _render_in_browser(
+    browser: Any,
     url: str,
     account: AccountCreds | None,
     deadline: float,
 ) -> FetchedDoc:
-    """Render page in headless Chromium, intercept data XHRs, paginate & scroll."""
-    from playwright.sync_api import sync_playwright
-
+    """Render a URL in a fresh isolated browser context on the persistent browser."""
     target_host = _host_of(url)
     origin = _origin_of(url)
     xhr_json: list[dict[str, Any]] = []
@@ -720,200 +813,312 @@ def _fetch_playwright(
     warnings: list[WarningItem] = []
 
     remaining_ms = max(2000, int((deadline - time.monotonic()) * 1000))
-    launch_kwargs: dict[str, Any] = {"headless": True}
-    exec_path = _chromium_executable_path()
-    if exec_path:
-        launch_kwargs["executable_path"] = exec_path
-
+    context = browser.new_context(ignore_https_errors=False)
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(**launch_kwargs)
-            try:
-                context = browser.new_context(ignore_https_errors=False)
+        # Block heavy non-text assets to speed up SPA escalations (B8).
+        def _route_handler(route: Any) -> None:
+            if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+                route.abort()
+            else:
+                route.continue_()
 
-                # Block heavy non-text assets to speed up SPA escalations (B8).
-                def _route_handler(route: Any) -> None:
-                    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
-                        route.abort()
-                    else:
-                        route.continue_()
+        context.route("**/*", _route_handler)
 
-                context.route("**/*", _route_handler)
-
-                # Scope account cookie strictly to target origin/host.
-                if account and account.cookie:
-                    cookie_pairs = _parse_cookie_header(account.cookie)
-                    if cookie_pairs:
-                        context.add_cookies(
-                            [
-                                {"name": k, "value": v, "url": origin}
-                                for k, v in cookie_pairs.items()
-                            ]
-                        )
-
-                page = context.new_page()
-
-                def _on_response(resp: Any) -> None:
-                    nonlocal xhr_bytes, xhr_auth_failed
-                    if _host_of(resp.url) != target_host:
-                        return
-                    if resp.status in (401, 403) and resp.request.resource_type in ("xhr", "fetch"):
-                        xhr_auth_failed = True
-                        return
-                    if _NOISY_XHR_RE.search(resp.url):
-                        return
-                    if len(xhr_json) >= MAX_XHR_PAYLOADS or xhr_bytes >= MAX_XHR_TOTAL_BYTES:
-                        return
-                    ctype = _clean_content_type(resp.headers.get("content-type"))
-                    if not _is_json(ctype):
-                        return
-                    try:
-                        raw = resp.body()
-                    except Exception:
-                        return
-                    if len(raw) > MAX_XHR_TOTAL_BYTES or xhr_bytes + len(raw) > MAX_XHR_TOTAL_BYTES:
-                        return
-                    try:
-                        parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        return
-                    payload_hash = hashlib.sha256(raw).hexdigest()
-                    dedup_key = (resp.url, payload_hash)
-                    if dedup_key in xhr_seen_keys:
-                        return
-                    xhr_seen_keys.add(dedup_key)
-                    xhr_bytes += len(raw)
-                    xhr_json.append({"url": resp.url, "data": parsed})
-
-                page.on("response", _on_response)
-
-                if _has_form_login(account) and account is not None:
-                    login_timeout = max(2000, min(6000, remaining_ms // 2))
-                    if _host_of(account.login_url) == target_host:
-                        try:
-                            _attempt_form_login(page, account, login_timeout)
-                        except Exception as exc:
-                            warnings.append(
-                                WarningItem(
-                                    "login_required",
-                                    _scrub(f"Form login attempt failed: {type(exc).__name__}", account),
-                                )
-                            )
-
-                nav_timeout = max(2000, int((deadline - time.monotonic()) * 1000) - 500)
-                resp = page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout)
-                status = resp.status if resp else 200
-                final_url = page.url
-
-                # Brief wait for initial XHR hydration.
-                page.wait_for_timeout(min(600, max(100, int((deadline - time.monotonic()) * 1000) // 4)))
-
-                # Bounded "load more" / pagination clicking.
-                for _ in range(MAX_LOAD_MORE_CLICKS):
-                    if time.monotonic() >= deadline - 1.2:
-                        warnings.append(
-                            WarningItem("partial", "Browser fetch reached time budget; returning partial content.")
-                        )
-                        break
-                    clicked = False
-                    candidates = page.locator("button, a, [role='button'], a[rel='next']")
-                    try:
-                        count = min(candidates.count(), 40)
-                    except Exception:
-                        break
-                    for i in range(count):
-                        if time.monotonic() >= deadline - 1.2:
-                            break
-                        el = candidates.nth(i)
-                        try:
-                            if not el.is_visible():
-                                continue
-                            rel = (el.get_attribute("rel") or "").lower()
-                            label = (el.inner_text(timeout=400) or "").strip()
-                            aria = (el.get_attribute("aria-label") or "").strip()
-                            probe = label or aria
-                            if probe and _DANGEROUS_BUTTON_RE.search(probe):
-                                continue
-                            if rel == "next" or (probe and _LOAD_MORE_BUTTON_RE.match(probe)):
-                                el.click(timeout=1500)
-                                page.wait_for_timeout(450)
-                                clicked = True
-                                break
-                        except Exception:
-                            continue
-                    if not clicked:
-                        break
-
-                _scroll_for_lazy_content(page, deadline)
-                _expand_details_elements(page)
-
-                html = page.content()
-
-                # Capture meaningful same-origin iframe content (embedded comment/doc widgets).
-                iframe_sections: list[str] = []
-                for frame in page.frames[1:]:
-                    if not frame.url or _host_of(frame.url) != target_host:
-                        continue
-                    try:
-                        f_html = frame.content()
-                        if len(_extract_visible_text(f_html)) >= 40:
-                            iframe_sections.append(
-                                f'<section data-iframe-src="{frame.url}">{f_html}</section>'
-                            )
-                    except Exception:
-                        continue
-                if iframe_sections:
-                    extra = "\n".join(iframe_sections)
-                    if "</body>" in html.lower():
-                        idx = html.lower().rfind("</body>")
-                        html = html[:idx] + extra + html[idx:]
-                    else:
-                        html = html + "\n" + extra
-
-                body = html.encode("utf-8", errors="replace")
-                is_wall = _looks_like_login_wall(status, html) or (
-                    xhr_auth_failed and len(_extract_visible_text(html).split()) < 100
+        # Scope account cookie strictly to target origin/host.
+        if account and account.cookie:
+            cookie_pairs = _parse_cookie_header(account.cookie)
+            if cookie_pairs:
+                context.add_cookies(
+                    [
+                        {"name": k, "value": v, "url": origin}
+                        for k, v in cookie_pairs.items()
+                    ]
                 )
-                if is_wall and not any(w.code == "login_required" for w in warnings):
+
+        page = context.new_page()
+
+        def _on_response(resp: Any) -> None:
+            nonlocal xhr_bytes, xhr_auth_failed
+            if _host_of(resp.url) != target_host:
+                return
+            if resp.status in (401, 403) and resp.request.resource_type in ("xhr", "fetch"):
+                xhr_auth_failed = True
+                return
+            if _NOISY_XHR_RE.search(resp.url):
+                return
+            if len(xhr_json) >= MAX_XHR_PAYLOADS or xhr_bytes >= MAX_XHR_TOTAL_BYTES:
+                return
+            ctype = _clean_content_type(resp.headers.get("content-type"))
+            if not _is_json(ctype):
+                return
+            try:
+                raw = resp.body()
+            except Exception:
+                return
+            if len(raw) > MAX_XHR_TOTAL_BYTES or xhr_bytes + len(raw) > MAX_XHR_TOTAL_BYTES:
+                return
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                return
+            payload_hash = hashlib.sha256(raw).hexdigest()
+            dedup_key = (resp.url, payload_hash)
+            if dedup_key in xhr_seen_keys:
+                return
+            xhr_seen_keys.add(dedup_key)
+            xhr_bytes += len(raw)
+            xhr_json.append({"url": resp.url, "data": parsed})
+
+        page.on("response", _on_response)
+
+        if _has_form_login(account) and account is not None:
+            login_timeout = max(2000, min(6000, remaining_ms // 2))
+            if _host_of(account.login_url) == target_host:
+                try:
+                    _attempt_form_login(page, account, login_timeout)
+                except Exception as exc:
                     warnings.append(
                         WarningItem(
                             "login_required",
-                            "Page still requires login after browser rendering.",
-                        )
-                    )
-                elif _looks_like_soft_404(status, html):
-                    warnings.append(
-                        WarningItem(
-                            "not_found",
-                            "Page returned HTTP 200 but appears to be a Not Found error page.",
+                            _scrub(f"Form login attempt failed: {type(exc).__name__}", account),
                         )
                     )
 
-                return FetchedDoc(
-                    url=final_url,
-                    status=status,
-                    content_type="text/html",
-                    body_bytes=body,
-                    html=html,
-                    xhr_json=xhr_json,
-                    used_browser=True,
-                    is_login_wall=is_wall,
-                    warnings=warnings,
+        nav_timeout = max(2000, int((deadline - time.monotonic()) * 1000) - 500)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout)
+        status = resp.status if resp else 200
+        final_url = page.url
+
+        # Brief wait for initial XHR hydration.
+        page.wait_for_timeout(min(600, max(100, int((deadline - time.monotonic()) * 1000) // 4)))
+
+        # Bounded "load more" / pagination clicking.
+        for _ in range(MAX_LOAD_MORE_CLICKS):
+            if time.monotonic() >= deadline - 1.2:
+                warnings.append(
+                    WarningItem("partial", "Browser fetch reached time budget; returning partial content.")
                 )
-            finally:
-                browser.close()
-    except Exception as exc:
-        msg = _scrub(f"Browser render failed: {type(exc).__name__}", account)
+                break
+            clicked = False
+            candidates = page.locator("button, a, [role='button'], a[rel='next']")
+            try:
+                count = min(candidates.count(), 40)
+            except Exception:
+                break
+            for i in range(count):
+                if time.monotonic() >= deadline - 1.2:
+                    break
+                el = candidates.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    rel = (el.get_attribute("rel") or "").lower()
+                    label = (el.inner_text(timeout=400) or "").strip()
+                    aria = (el.get_attribute("aria-label") or "").strip()
+                    probe = label or aria
+                    if probe and _DANGEROUS_BUTTON_RE.search(probe):
+                        continue
+                    if rel == "next" or (probe and _LOAD_MORE_BUTTON_RE.match(probe)):
+                        el.click(timeout=1500)
+                        page.wait_for_timeout(450)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if not clicked:
+                break
+
+        _scroll_for_lazy_content(page, deadline)
+        _expand_details_elements(page)
+
+        html = page.content()
+        extra_sections: list[str] = []
+
+        # Capture open Shadow DOM content (Web-Component comment/doc widgets).
+        extra_sections.extend(_collect_shadow_dom_sections(page))
+
+        # Capture meaningful same-origin iframe content (embedded comment/doc widgets).
+        for frame in page.frames[1:]:
+            if not frame.url or _host_of(frame.url) != target_host:
+                continue
+            try:
+                f_html = frame.content()
+                if len(_extract_visible_text(f_html)) >= 40:
+                    safe_src = html_lib.escape(frame.url, quote=True)
+                    extra_sections.append(f'<section data-iframe-src="{safe_src}">{f_html}</section>')
+            except Exception:
+                continue
+
+        if extra_sections:
+            html = _inject_before_body_end(html, "\n".join(extra_sections))
+
+        body = html.encode("utf-8", errors="replace")
+        is_wall = _looks_like_login_wall(status, html) or (
+            xhr_auth_failed and len(_extract_visible_text(html).split()) < 100
+        )
+        if is_wall and not any(w.code == "login_required" for w in warnings):
+            warnings.append(
+                WarningItem(
+                    "login_required",
+                    "Page still requires login after browser rendering.",
+                )
+            )
+        elif _looks_like_soft_404(status, html):
+            warnings.append(
+                WarningItem(
+                    "not_found",
+                    "Page returned HTTP 200 but appears to be a Not Found error page.",
+                )
+            )
+
         return FetchedDoc(
-            url=url,
-            status=0,
+            url=final_url,
+            status=status,
             content_type="text/html",
-            body_bytes=b"",
-            html="",
+            body_bytes=body,
+            html=html,
             xhr_json=xhr_json,
             used_browser=True,
-            warnings=warnings + [WarningItem("partial", msg)],
+            is_login_wall=is_wall,
+            warnings=warnings,
         )
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
+
+
+class _PlaywrightWorker:
+    """Thread-safe persistent headless Chromium worker for low-latency SPA fetches.
+
+    Playwright's sync API is bound to the thread that starts it. This worker owns a
+    single daemon thread and a persistent Browser instance; each request executes in
+    a fresh isolated BrowserContext so cookies and routes never leak across requests.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._run,
+                name="fetcher-playwright-worker",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        exec_path = _chromium_executable_path()
+        if exec_path:
+            launch_kwargs["executable_path"] = exec_path
+
+        pw = None
+        browser = None
+        try:
+            pw = sync_playwright().start()
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                url, account, deadline, done_event, holder = item
+                if time.monotonic() >= deadline:
+                    holder["doc"] = FetchedDoc(
+                        url=url,
+                        status=0,
+                        content_type="text/html",
+                        body_bytes=b"",
+                        html="",
+                        used_browser=True,
+                        warnings=[WarningItem("partial", "Browser queue wait exceeded time budget.")],
+                    )
+                    done_event.set()
+                    continue
+                try:
+                    if browser is None or not browser.is_connected():
+                        browser = pw.chromium.launch(**launch_kwargs)
+                    holder["doc"] = _render_in_browser(browser, url, account, deadline)
+                except Exception as exc:
+                    msg = _scrub(f"Browser render failed: {type(exc).__name__}", account)
+                    holder["doc"] = FetchedDoc(
+                        url=url,
+                        status=0,
+                        content_type="text/html",
+                        body_bytes=b"",
+                        html="",
+                        used_browser=True,
+                        warnings=[WarningItem("partial", msg)],
+                    )
+                    # Reset browser on failure so next request gets a clean process.
+                    try:
+                        if browser is not None and not browser.is_connected():
+                            browser = None
+                    except Exception:
+                        browser = None
+                finally:
+                    done_event.set()
+        finally:
+            try:
+                if browser is not None:
+                    browser.close()
+            except Exception:
+                pass
+            try:
+                if pw is not None:
+                    pw.stop()
+            except Exception:
+                pass
+
+    def fetch(self, url: str, account: AccountCreds | None, deadline: float) -> FetchedDoc:
+        self._ensure_started()
+        done_event = threading.Event()
+        holder: dict[str, FetchedDoc] = {}
+        self._queue.put((url, account, deadline, done_event, holder))
+        wait_s = max(0.5, (deadline - time.monotonic()) + 1.5)
+        if not done_event.wait(timeout=wait_s):
+            return FetchedDoc(
+                url=url,
+                status=0,
+                content_type="text/html",
+                body_bytes=b"",
+                html="",
+                used_browser=True,
+                warnings=[WarningItem("partial", "Browser worker timed out waiting for render.")],
+            )
+        return holder["doc"]
+
+    def stop(self) -> None:
+        with self._lock:
+            thread = self._thread
+            if thread is None or not thread.is_alive():
+                self._thread = None
+                return
+            self._queue.put(None)
+        thread.join(timeout=5.0)
+        with self._lock:
+            self._thread = None
+
+
+_BROWSER_WORKER = _PlaywrightWorker()
+atexit.register(close_browser_worker)
+atexit.register(close_http_client)
+
+
+def _fetch_playwright(
+    url: str,
+    account: AccountCreds | None,
+    deadline: float,
+) -> FetchedDoc:
+    """Render page using the persistent headless Chromium worker."""
+    return _BROWSER_WORKER.fetch(url, account, deadline)
 
 
 def fetch_document(

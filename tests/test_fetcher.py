@@ -21,7 +21,13 @@ if str(ROOT) not in sys.path:
 
 from contracts import AccountCreds
 import fetcher
-from fetcher import _looks_like_login_wall, check_page_changed, close_http_client, fetch_document
+from fetcher import (
+    _looks_like_login_wall,
+    check_page_changed,
+    close_browser_worker,
+    close_http_client,
+    fetch_document,
+)
 
 LONG_ARTICLE = " ".join(["distributed systems benchmarking latency throughput"] * 60)
 
@@ -227,6 +233,19 @@ class _PrimaryHandler(BaseHTTPRequestHandler):
               </script>
             </body></html>"""
             self._send(200, html.encode(), "text/html; charset=utf-8")
+        elif self.path == "/shadow-widget":
+            html = """<!doctype html><html><body>
+              <h1>Release Notes</h1>
+              <div id="widget-host"></div>
+              <script>
+                const host = document.getElementById('widget-host');
+                const root = host.attachShadow({ mode: 'open' });
+                const p = document.createElement('p');
+                p.textContent = 'Verified comment inside open Shadow DOM widget.';
+                root.appendChild(p);
+              </script>
+            </body></html>"""
+            self._send(200, html.encode(), "text/html; charset=utf-8")
         elif self.path == "/big-stream":
             self._send(200, b"A" * 5000, "text/plain")
         elif self.path == "/missing":
@@ -275,6 +294,8 @@ class FetcherTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        close_browser_worker()
+        close_http_client()
         cls.srv1.shutdown()
         cls.srv1.server_close()
         cls.srv2.shutdown()
@@ -449,6 +470,30 @@ class FetcherTests(unittest.TestCase):
         finally:
             fetcher.MAX_BODY_BYTES = old_cap
             close_http_client()
+
+    def test_21_shadow_dom_pierced(self) -> None:
+        doc = fetch_document(f"{self.base1}/shadow-widget", timeout_s=12.0)
+        self.assertTrue(doc.used_browser)
+        self.assertIn("data-shadow-host=", doc.html)
+        self.assertIn("Verified comment inside open Shadow DOM widget.", doc.html)
+
+    def test_22_persistent_browser_worker_reused_and_isolated(self) -> None:
+        # First call warms up or reuses the worker with a cookie.
+        creds = AccountCreds(cookie="session=secret123")
+        d1 = fetch_document(f"{self.base1}/forum", account=creds, timeout_s=12.0)
+        self.assertTrue(d1.used_browser)
+        # Second call WITHOUT creds must not leak cookies or slow-start a new browser.
+        t0 = time.monotonic()
+        d2 = fetch_document(f"{self.base1}/aria-forum", timeout_s=12.0)
+        elapsed = time.monotonic() - t0
+        self.assertTrue(d2.used_browser)
+        self.assertIn("Loaded via aria-label button!", d2.html)
+        self.assertLess(elapsed, 6.0)
+        # Verify worker shutdown + transparent restart works cleanly.
+        close_browser_worker()
+        d3 = fetch_document(f"{self.base1}/shadow-widget", timeout_s=12.0)
+        self.assertTrue(d3.used_browser)
+        self.assertIn("Verified comment inside open Shadow DOM widget.", d3.html)
 
 
 if __name__ == "__main__":
