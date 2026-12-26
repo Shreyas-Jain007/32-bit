@@ -1282,7 +1282,13 @@ def _extract_pdf_slices(doc: FetchedDoc) -> tuple[list[_DraftSlice], list[Warnin
                 if len(first_txt) <= 80 and not first_txt.endswith(".") and _PDF_HEADING_RE.match(first_txt):
                     page_title = f"Page {page_num} — {first_txt}"
                 else:
-                    page_title = f"Page {page_num}"
+                    excerpt = ""
+                    for _blk in ordered_blocks:
+                        cand = " ".join(_blk[4].split("\n\n", 1)[0].split())
+                        if 12 <= len(cand):
+                            excerpt = cand[:64].rstrip(" ,;:-")
+                            break
+                    page_title = f"Page {page_num} — {excerpt}" if excerpt else f"Page {page_num}"
                 page_text = "\n\n".join(b[4] for b in ordered_blocks)
                 total_extracted += len(page_text)
                 chunks = _split_long_text(page_text)
