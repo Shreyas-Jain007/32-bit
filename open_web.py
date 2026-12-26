@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-USER_AGENT = f"32bit-agent-search/1.0 (contact: {os.environ.get('SEC_CONTACT_EMAIL', '32bit-agent-search@users.noreply.github.com')})"
+USER_AGENT = f"32bitAgentSearch/1.0 {os.environ.get('SEC_CONTACT_EMAIL', 'research@32bit-search.org')}"
 MAX_RESULTS = 10
 
 _CACHE_LOCK = threading.Lock()
@@ -396,7 +396,7 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
                             report_hits.append((score, sn, hf))
                     report_hits.sort(key=lambda x: -x[0])
                     # Return the authoritative primary statement report — EXCEPT when query asks for
-                    # a specific line label (e.g. "inventories") that XBRL R*.htm renamed (e.g. "Inventory, Net"),
+                    # a specific line label (e.g. "inventories") absent from XBRL R*.htm altogether,
                     # in which case prefer the primary 10-K HTML (fast-sliced by slicer.py to the exact table).
                     for _, sn, hf in report_hits[:1]:
                         r_url = f"{base_dir}/{hf}"
@@ -405,7 +405,8 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
                             try:
                                 _sec_throttle()
                                 r_check = client.get(r_url)
-                                if r_check.status_code == 200 and "inventories" not in r_check.text.lower():
+                                r_low = r_check.text.lower() if r_check.status_code == 200 else ""
+                                if r_check.status_code == 200 and not any(k in r_low for k in ("inventories", "inventory")):
                                     use_primary = True
                             except Exception:
                                 pass
@@ -466,6 +467,10 @@ _CAP_ENTITY_RE = re.compile(
 )
 _SUBPAGE_NOISE_RE = re.compile(
     r"\b(?:endowment|commemorative\s+coins?|lampoon|press|disambiguation|rustic|law\s+enforcement\s+rangers)\b",
+    re.IGNORECASE,
+)
+_WIKI_DISAMBIG_EXTRACT_RE = re.compile(
+    r"\b(?:may\s+refer\s+to\s*:?|can\s+refer\s+to\s*:?|is\s+a\s+surname|is\s+a\s+family\s+name|is\s+a\s+given\s+name)\b",
     re.IGNORECASE,
 )
 _NAMED_AFTER_RE = re.compile(
@@ -923,8 +928,12 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             continue
         if asks_river and "lake" in t_low and "lake" not in q_toks:
             continue
+        raw_snip = extracts.get(title) or by_title.get(title) or ""
+        # Skip untagged disambiguation / surname / given-name pages (e.g. "Eiffel -> ... may refer to:").
+        if raw_snip and _WIKI_DISAMBIG_EXTRACT_RE.search(raw_snip[:320]) and not any(w in q_low for w in ("surname", "family name", "given name", "disambiguation")):
+            continue
         url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='():,._-')}"
-        snippet = extracts.get(title) or by_title.get(title) or ""
+        snippet = raw_snip
         if (primary_ent and t_low == primary_ent) or (len(t_low) >= 4 and q_low.startswith(t_low)):
             snippet = f"{title}. {title}. {title}. {snippet}"
         if re.search(r"\b(?:is|was)\s+the\s+(?:longest|largest|highest|oldest|tallest|deepest|smallest|first|only)\b", snippet[:240], re.I):
@@ -941,6 +950,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     # Multi-hop namesake hop: if query asks for biography/birth/namesake of someone X is named after,
     # look up that named person's Wikipedia page directly from the highest-matching lead article.
     wants_person_hop = any(k in q_low for k in ("biography", "birth year", "birth date", "born", "namesake", "who gave his name", "named for", "named after"))
+    person_name = ""
+    hopped_title = ""
     if wants_person_hop and out and time.monotonic() < deadline - 1.5:
         q_match_toks = set(re.findall(r"[a-z]{3,}", q_low)) - _WIKI_FILLER
         # Sort candidates to inspect primary entity first, then highest query-token overlap in title+snippet.
@@ -1004,6 +1015,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                                         pex = " ".join(str(pg.get("extract") or "").split())[:700]
                                         break
                                 purl = f"https://en.wikipedia.org/wiki/{quote(ptitle.replace(' ', '_'), safe='():,._-')}"
+                                hopped_title = ptitle
                                 # Prepend person snippet containing query terms so discovery keeps the namesake biography at #0.
                                 out.insert(
                                     0,
@@ -1020,6 +1032,25 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     # If the exact primary entity article is present, move it directly to position 0 (unless a namesake biography hop just ran).
     if primary_ent and not (wants_person_hop and out and "named after " in out[0]["snippet"].lower()):
         out.sort(key=lambda it: 0 if it["title"].lower() == f"{primary_ent} - wikipedia" else 1)
+
+    # For namesake/biography hop queries, keep pages whose title matches the resolved namesake
+    # or the primary entity (or whose lead text mentions the resolved namesake), avoiding unrelated
+    # biographies that only share a tangentially mentioned landmark (e.g. "72 names on the Eiffel Tower").
+    if wants_person_hop and out and hopped_title:
+        hn_low = hopped_title.lower()
+        hn_base = re.sub(r"\s*\([^)]*\)\s*", " ", hn_low).strip()
+        hn_toks = [t for t in re.findall(r"[a-z]{4,}", hn_base) if t not in _WIKI_FILLER]
+        ent_toks = [t for t in re.findall(r"[a-z]{4,}", primary_ent) if t not in _WIKI_FILLER][:2] if primary_ent else []
+        filtered = [
+            it for it in out
+            if (ent_toks and all(t in it["title"].lower() for t in ent_toks))
+            or hn_low in it["title"].lower()
+            or (hn_toks and all(t in it["title"].lower() for t in hn_toks))
+            or (hn_base and hn_base in it["snippet"].lower())
+            or (asks_river and "river" in it["title"].lower())
+        ]
+        if filtered:
+            out = filtered
     return out
 
 

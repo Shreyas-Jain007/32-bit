@@ -526,8 +526,8 @@ def _fetch_httpx(
         cur_host = _host_of(current_url)
         # SEC EDGAR requires a descriptive User-Agent with contact info + fair-access spacing.
         if cur_host == "sec.gov" or cur_host.endswith(".sec.gov"):
-            sec_email = os.environ.get("SEC_CONTACT_EMAIL", "32bit-agent-search@users.noreply.github.com")
-            req_headers["User-Agent"] = f"32bit-agent-search/1.0 (contact: {sec_email})"
+            sec_email = os.environ.get("SEC_CONTACT_EMAIL", "research@32bit-search.org")
+            req_headers["User-Agent"] = f"32bitAgentSearch/1.0 {sec_email}"
             global _SEC_LAST_REQ
             with _SEC_RATE_LOCK:
                 now = time.monotonic()

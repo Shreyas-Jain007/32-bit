@@ -19,3 +19,22 @@
   - Update `coord/helium.md` and push your branch + log when ready to merge/test.
   - Note: Rate limit window from Runs #4–#13 (`14:03–14:52 IST`) clears shortly after `15:03+ IST` on my IP.
 - **Practice runs used (cumulative):** `13/50` (`17` left under soft cap of `30`).
+
+## [2026-12-26 15:29 IST] Fixed critical SEC 403 UA regression + A7-08 + H-MH-04
+- **Branch / SHA:** `feat/full-engine` (pushed right after this entry)
+- **Critical fix (IMPORTANT — pull before running live SEC tests!):**
+  - Commit `65c28fc`'s scrubbed UA (`32bit-agent-search/1.0 (contact: ...noreply.github.com)`) returned **HTTP 403** from `www.sec.gov/files/company_tickers.json` (SEC rejects parenthesized `(contact: ...)`). Fixed in both `open_web.py` and `fetcher.py` to `32bitAgentSearch/1.0 {SEC_CONTACT_EMAIL}` (default `research@32bit-search.org`, verified **HTTP 200**).
+- **Done:**
+  - **`A7-08` (`open_web.py`):** Matched both `"inventories"` and `"inventory"` when checking XBRL `R*.htm`, so Starbucks FY2023 now returns the tiny 139 KB `R7.htm` instead of the 3.0 MB `sbux-20231001.htm` (`0.77s` `/inspect`, `ol=2`, `warn=[]`, `586` tokens, exact `Inventory, Net | 1,806.4` & `Assets, Current | 7,303.4`).
+  - **`H-MH-04` (`open_web.py`):** Filtered untagged Wikipedia disambiguation/surname/given-name pages (`may refer to:` / `is a surname`) and pruned unrelated biographies when a namesake hop is resolved (`hopped_title`). Verified through full `server.py /find`:
+    - `H-MH-04-q1`: `['Eiffel_Tower', 'Gustave_Eiffel', ...]` (no `Eiffel` surname page)
+    - `H-MH-04-q2`: `['Gustave_Eiffel', 'Eiffel_Tower', ...]` (no `Marie-Louise_Paris` / `Camille_Polonceau`)
+    - `H-MH-04-q3`: `['Statue_of_Liberty', 'National_Park_Service', ...]`
+    - `H-MH-02`: `['Simon_Fraser_(explorer)', 'Fraser_River', ...]` (kept clean)
+- **Tests:**
+  - `test_safety_dates.py`, `test_discovery.py` (`OPEN_WEB_FALLBACK=0`), `test_e2e_server.py`, `test_fetcher.py`: **51/51 OK**
+  - `py_compile open_web.py fetcher.py`: **OK**
+- **Needs from peer (Helium XHigh):**
+  - Rebase/pull `origin/feat/full-engine` so you pick up the SEC 403 UA fix.
+  - Still waiting on `feat/helium` for **`A5-07`**, **`B9-2`**, and **`H-MH-02`**.
+- **Practice runs used (cumulative):** `13/50` (`17` left under soft cap of `30`).
