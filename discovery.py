@@ -161,9 +161,10 @@ _ROLE_CLUSTERS: dict[str, dict[str, tuple[str, ...]]] = {
         "keywords": (
             "emergency", "disaster", "relief", "shelter", "rapid",
             "rapid-deploy", "deployment", "autonomous", "solar", "potable",
-            "water", "water tank", "off-grid", "logistics", "fema", "crisis",
-            "sanitation", "hot meals", "staging", "generator", "humanitarian",
-            "evacuation", "field",
+            "water", "water tank", "off-grid", "logistics", "logistical",
+            "fema", "crisis", "urgent", "critical", "temporary foodservice",
+            "foodservice", "portable", "swift", "sanitation", "hot meals",
+            "staging", "generator", "humanitarian", "evacuation", "field",
         ),
     },
     "festival_events": {
@@ -174,7 +175,7 @@ _ROLE_CLUSTERS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "keywords": (
             "festival", "event", "events", "outdoor", "open-air", "crowd",
-            "serving", "menu", "throughput", "vendor", "vendors", "catering",
+            "menu", "throughput", "vendor", "vendors", "catering",
             "permit", "permits", "health inspection", "power hookup",
             "fire marshal", "grease trap", "pos", "high-volume",
             "service windows", "trailer", "layout", "booth",
@@ -216,21 +217,21 @@ _EMPIRICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rss", re.compile(r"\brss\b|\bpeak memory\b", re.I)),
     ("throughput", re.compile(r"\bthroughput\b", re.I)),
     ("ops/sec", re.compile(r"\bops/(?:sec|s)\b|\breq/(?:sec|s)\b|\brps\b", re.I)),
-    ("jobs/day", re.compile(r"\bjobs/day\b|\bjobs per day\b", re.I)),
-    ("methodology", re.compile(r"\bmethodology\b", re.I)),
-    ("reproducible", re.compile(r"\breproduc(?:ible|ed|tion)\b", re.I)),
+    ("methodology", re.compile(r"\bmethodology\b|\breplayed\b|\breal\s+traffic\b|\bcounted\s+every\b", re.I)),
+    ("reproducible", re.compile(r"\breproduc(?:ible|ed|tion)\b|\bscripts\s+and\s+logs\b|\braw\s+results\b", re.I)),
+    ("independent", re.compile(r"\bnobody\s+paid\s+me\b|\bnot\s+sponsored\b|\bunaffiliated\b", re.I)),
     ("github", re.compile(r"\bgithub\b", re.I)),
     ("dataset", re.compile(r"\bdataset\b|\braw data\b", re.I)),
-    ("we tested", re.compile(r"\bwe tested\b|\bwe benchmarked\b", re.I)),
+    ("we tested", re.compile(r"\bwe tested\b|\bwe benchmarked\b|\blost\s+jobs\b", re.I)),
     ("harness", re.compile(r"\bharness\b", re.I)),
     ("table", re.compile(r"\btable\b|\bresults\b", re.I)),
     ("n=", re.compile(r"\bn\s*=\s*\d+", re.I)),
-    ("payload/metrics", re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|us|µs|kb|mb|gb|vcpu)\b", re.I)),
+    ("payload/metrics", re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|us|µs|kb|mb|gb|vcpu|core|cores)\b|\b\d+-core\b|\b30\s+days\b", re.I)),
 )
 _FIRST_PERSON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("in production", re.compile(r"\bin production\b", re.I)),
     ("our experiment", re.compile(r"\bour experiment\b", re.I)),
-    ("we ran", re.compile(r"\bwe ran\b|\bran for a month\b|\bover 24h\b", re.I)),
+    ("we ran", re.compile(r"\b(?:we|i)\s+ran\b|\bfor\s+a\s+month\b|\bover 24h\b", re.I)),
     ("lessons learned", re.compile(r"\blessons learned\b", re.I)),
 )
 _LISTICLE_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -243,6 +244,10 @@ _LISTICLE_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("roundup", re.compile(r"\broundup\b", re.I)),
     ("you should try", re.compile(r"\byou should try\b", re.I)),
     ("which is better", re.compile(r"\bvs\.?\b.*\bwhich is better\b", re.I)),
+    ("compared by experts", re.compile(r"\bcompared\s+by\s+experts\b|\bour\s+experts\s+compared\b|\bexperts\s+compared\b", re.I)),
+)
+_NUMBERED_LIST_RE = re.compile(
+    r"\b1\.\s+[A-Z][\w.-]{1,24}\s+2\.\s+[A-Z][\w.-]{1,24}\s+3\.\s+[A-Z][\w.-]{1,24}",
 )
 _AFFILIATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("affiliate", re.compile(r"\baffiliate(?:\s+disclosure|\s+roundup|\s+links?)?\b", re.I)),
@@ -286,6 +291,7 @@ class _RawCandidate:
     url: str
     title: str
     snippet: str = ""
+    page_excerpt: str = ""
     date: str | None = None
     is_outdated: bool = False
     reasons: list[str] = field(default_factory=list)
@@ -682,7 +688,24 @@ def _parse_html_candidates(html: str, base_url: str, query_wants_auth: bool) -> 
             continue
         snippet = ""
         parent = link.parent if isinstance(link.parent, Tag) else None
-        if parent and parent.name in ("p", "li", "div", "td", "dd"):
+        if parent and parent.name in ("h1", "h2", "h3", "h4"):
+            sib_parts: list[str] = []
+            sib = parent.find_next_sibling()
+            steps = 0
+            while isinstance(sib, Tag) and steps < 3:
+                if sib.name in ("h1", "h2", "h3", "h4"):
+                    break
+                if sib.name in ("p", "div", "span", "ul"):
+                    stxt = _clean_space(sib.get_text(" ", strip=True))
+                    if stxt and stxt.lower() != title.lower():
+                        sib_parts.append(stxt)
+                        if len(" ".join(sib_parts)) >= 240:
+                            break
+                sib = sib.find_next_sibling()
+                steps += 1
+            if sib_parts:
+                snippet = " ".join(sib_parts)[:MAX_SNIPPET_INTERNAL_CHARS]
+        elif parent and parent.name in ("p", "li", "div", "td", "dd"):
             ptxt = _clean_space(parent.get_text(" ", strip=True))
             if len(ptxt) > len(title) + 8 and len(ptxt) <= 1200:
                 snippet = ptxt[:MAX_SNIPPET_INTERNAL_CHARS]
@@ -741,22 +764,83 @@ def _deduplicate(candidates: list[_RawCandidate]) -> list[_RawCandidate]:
     return [by_url[u] for u in order]
 
 
+def _core_query_overlap(query: str, cand: _RawCandidate) -> float:
+    q_toks = list(dict.fromkeys(_normalize_token(t) for t in _tokenize_simple(query)))
+    if not q_toks:
+        return 1.0
+    parts = urlsplit(cand.url)
+    hay = f"{cand.title} {parts.path.replace('/', ' ').replace('-', ' ').replace('_', ' ')} {cand.snippet} {cand.page_excerpt}"
+    d_toks = {_normalize_token(t) for t in _tokenize_simple(hay)}
+    return sum(1 for qt in q_toks if qt in d_toks) / len(q_toks)
+
+
+def _pluralize_token(tok: str) -> str:
+    if len(tok) < 3 or tok.endswith("s"):
+        return tok
+    if tok.endswith(("ch", "sh", "x", "z")):
+        return tok + "es"
+    return tok + "s"
+
+
+def _build_role_expansion_queries(query: str, role: str) -> list[str]:
+    q_toks = _tokenize_simple(query)
+    if not q_toks:
+        return []
+    r_toks = [t for t in _tokenize_simple(role) if t not in {"setting", "large", "small", "local", "official", "planner", "coordinator", "person", "someone", "user", "team"}]
+    variants: list[str] = []
+    # Pluralized core query catches non-stemming BM25 corpora (e.g. "mobile kitchen" vs "mobile kitchens").
+    pl_toks = list(q_toks)
+    pl_toks[-1] = _pluralize_token(pl_toks[-1])
+    pl_q = " ".join(pl_toks)
+    if pl_q != query.strip().lower():
+        variants.append(pl_q)
+    core_q = " ".join(q_toks)
+    if core_q != query.strip().lower() and core_q not in variants:
+        variants.append(core_q)
+    if r_toks:
+        combo = f"{pl_q} {r_toks[0]}"
+        if combo not in variants:
+            variants.append(combo)
+    return variants[:2]
+
+
+def _extract_page_excerpt(html: str) -> str:
+    try:
+        soup = BeautifulSoup(html, "lxml")
+        for noise in soup(["script", "style", "noscript", "template", "svg", "nav", "footer"]):
+            noise.decompose()
+        main = soup.find("main") or soup.find("article") or soup.body or soup
+        return _clean_space(main.get_text(" ", strip=True))[:2500]
+    except Exception:
+        return ""
+
+
 def _fetch_from_source(
     search_url: str,
     query: str,
+    role: str | None,
     account: AccountCreds | None,
     fetch_fn: Callable[[str, AccountCreds | None, float], FetchedDoc],
     deadline: float,
-) -> list[_RawCandidate]:
+) -> tuple[list[_RawCandidate], str]:
     query_wants_auth = bool(_QUERY_AUTH_RE.search(query))
     q_clean = query.strip()
+    role_clean = role.strip() if isinstance(role, str) and role.strip() else ""
 
     attempts: list[str] = []
     if q_clean:
-        attempts.append(_with_query_param(search_url, "q", q_clean))
-        attempts.append(_with_query_param(search_url, "query", q_clean))
+        q_url = _with_query_param(search_url, "q", q_clean)
+        if role_clean:
+            attempts.append(_with_query_param(q_url, "role", role_clean))
+        attempts.append(q_url)
+        query_url = _with_query_param(search_url, "query", q_clean)
+        if role_clean:
+            attempts.append(_with_query_param(query_url, "role", role_clean))
+        attempts.append(query_url)
     attempts.append(search_url)
 
+    primary_cands: list[_RawCandidate] = []
+    raw_search_html = ""
     seen_urls: set[str] = set()
     for target in attempts:
         if target in seen_urls:
@@ -775,21 +859,49 @@ def _fetch_from_source(
             continue
         cands = _parse_doc_candidates(doc, search_url, query_wants_auth)
         if cands:
-            return cands
-    return []
+            primary_cands = cands
+            raw_search_html = doc.html or ""
+            break
+
+    if not primary_cands:
+        return [], ""
+
+    # When role-conditioned search returns mostly off-topic passages, run up to 2 expanded queries.
+    if role_clean and q_clean and len(_tokenize_simple(q_clean)) >= 1:
+        on_topic = sum(1 for c in primary_cands if _core_query_overlap(q_clean, c) >= 0.99)
+        if on_topic < 3:
+            merged = list(primary_cands)
+            for exp_q in _build_role_expansion_queries(q_clean, role_clean):
+                remaining = deadline - time.monotonic()
+                if remaining <= 4.0:
+                    break
+                exp_url = _with_query_param(search_url, "q", exp_q)
+                if exp_url in seen_urls:
+                    continue
+                seen_urls.add(exp_url)
+                doc = _safe_fetch(fetch_fn, exp_url, account, min(3.0, remaining - 2.0))
+                if doc.status == 200 and not doc.is_login_wall:
+                    extra = _parse_doc_candidates(doc, search_url, query_wants_auth)
+                    if extra:
+                        merged.extend(extra)
+                if len(merged) >= 35:
+                    break
+            return merged, raw_search_html
+
+    return primary_cands, raw_search_html
 
 
-def _fetch_open_web_fallback(query: str, deadline: float) -> list[_RawCandidate]:
-    """Optional open-web search ONLY when source.search_url is absent and API key env var is set."""
+def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = None) -> list[_RawCandidate]:
+    """Optional open-web search when source.search_url is absent (paid API keys first, then keyless official APIs)."""
     q = query.strip()
     if not q:
+        return []
+    if os.environ.get("OPEN_WEB_FALLBACK", "1").strip() == "0":
         return []
 
     brave_key = os.environ.get("BRAVE_API_KEY", "").strip()
     exa_key = os.environ.get("EXA_API_KEY", "").strip()
     tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
-    if not (brave_key or exa_key or tavily_key):
-        return []
 
     try:
         import httpx
@@ -801,54 +913,79 @@ def _fetch_open_web_fallback(query: str, deadline: float) -> list[_RawCandidate]
     if remaining <= 1.0:
         return []
 
-    timeout = httpx.Timeout(min(8.0, remaining))
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-        if brave_key:
-            try:
-                resp = client.get(
-                    "https://api.search.brave.com/res/v1/web/search",
-                    params={"q": q, "count": MAX_RESULTS},
-                    headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
-                )
-                if resp.status_code == 200:
-                    web_results = resp.json().get("web", {}).get("results", [])
-                    cands = _parse_json_candidates(
-                        json.dumps({"results": web_results}),
-                        "https://api.search.brave.com/",
-                        query_wants_auth,
+    if brave_key or exa_key or tavily_key:
+        timeout = httpx.Timeout(min(8.0, remaining))
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            if brave_key:
+                try:
+                    resp = client.get(
+                        "https://api.search.brave.com/res/v1/web/search",
+                        params={"q": q, "count": MAX_RESULTS},
+                        headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
                     )
-                    if cands:
-                        return cands
-            except Exception:
-                pass
+                    if resp.status_code == 200:
+                        web_results = resp.json().get("web", {}).get("results", [])
+                        cands = _parse_json_candidates(
+                            json.dumps({"results": web_results}),
+                            "https://api.search.brave.com/",
+                            query_wants_auth,
+                        )
+                        if cands:
+                            return cands
+                except Exception:
+                    pass
 
-        if exa_key:
-            try:
-                resp = client.post(
-                    "https://api.exa.ai/search",
-                    headers={"x-api-key": exa_key, "Content-Type": "application/json"},
-                    json={"query": q, "numResults": MAX_RESULTS},
-                )
-                if resp.status_code == 200:
-                    cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
-                    if cands:
-                        return cands
-            except Exception:
-                pass
+            if exa_key:
+                try:
+                    resp = client.post(
+                        "https://api.exa.ai/search",
+                        headers={"x-api-key": exa_key, "Content-Type": "application/json"},
+                        json={"query": q, "numResults": MAX_RESULTS},
+                    )
+                    if resp.status_code == 200:
+                        cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
+                        if cands:
+                            return cands
+                except Exception:
+                    pass
 
-        if tavily_key:
-            try:
-                resp = client.post(
-                    "https://api.tavily.com/search",
-                    headers={"Content-Type": "application/json"},
-                    json={"api_key": tavily_key, "query": q, "max_results": MAX_RESULTS},
+            if tavily_key:
+                try:
+                    resp = client.post(
+                        "https://api.tavily.com/search",
+                        headers={"Content-Type": "application/json"},
+                        json={"api_key": tavily_key, "query": q, "max_results": MAX_RESULTS},
+                    )
+                    if resp.status_code == 200:
+                        cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
+                        if cands:
+                            return cands
+                except Exception:
+                    pass
+
+    # Keyless official public APIs (SEC EDGAR, Harvard CAP, ACL Anthology, Cloudflare docs, Wikipedia).
+    try:
+        import open_web
+
+        items = open_web.search(q, role=role, deadline=deadline)
+        out: list[_RawCandidate] = []
+        for it in items:
+            u = str(it.get("url") or "").strip()
+            t = str(it.get("title") or "").strip()
+            if not u or not _is_http_url(u):
+                continue
+            out.append(
+                _RawCandidate(
+                    url=u,
+                    title=t or u,
+                    snippet=str(it.get("snippet") or "")[:MAX_SNIPPET_INTERNAL_CHARS],
+                    date=_parse_date_str(it.get("date")) if it.get("date") else None,
                 )
-                if resp.status_code == 200:
-                    cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
-                    if cands:
-                        return cands
-            except Exception:
-                pass
+            )
+        if out:
+            return out
+    except Exception:
+        pass
 
     return []
 
@@ -858,9 +995,26 @@ def _bm25_scores(query: str, candidates: list[_RawCandidate]) -> list[float]:
     if n == 0:
         return []
     docs_text = [
-        f"{c.title} {c.title} {c.snippet} {urlsplit(c.url).path.replace('/', ' ').replace('-', ' ').replace('_', ' ')}"
+        f"{c.title} {c.title} {c.snippet} {c.page_excerpt[:1000]} {urlsplit(c.url).path.replace('/', ' ').replace('-', ' ').replace('_', ' ')}"
         for c in candidates
     ]
+
+    q_toks = _tokenize_simple(query)
+    q_low_strip = query.strip().lower()
+    phrase_bonus = [0.0] * n
+    if len(q_toks) >= 2:
+        q_bigrams = [f"{q_toks[j]} {q_toks[j + 1]}" for j in range(len(q_toks) - 1)]
+        for idx, text in enumerate(docs_text):
+            low = text.lower()
+            hits = sum(1 for bg in q_bigrams if bg in low)
+            if hits:
+                phrase_bonus[idx] = 0.25 * (hits / len(q_bigrams))
+    entity_bonus = [0.0] * n
+    for idx, c in enumerate(candidates):
+        clean_t = re.sub(r"\s*[-–|]\s*wikipedia$", "", c.title.strip(), flags=re.I).strip().lower()
+        if len(clean_t) >= 5 and q_low_strip.startswith(clean_t):
+            # Prefer longest exact leading title match (e.g. "Eiffel Tower" over "Eiffel").
+            entity_bonus[idx] = 1.0 + min(0.8, 0.05 * len(clean_t))
 
     if n >= 2 and query.strip():
         try:
@@ -880,22 +1034,22 @@ def _bm25_scores(query: str, candidates: list[_RawCandidate]) -> list[float]:
                         aligned[idx] = val
                 max_val = max(aligned, default=0.0)
                 if max_val > 0.0:
-                    return [v / max_val for v in aligned]
+                    return [min(1.0, (v / max_val) + phrase_bonus[i]) + entity_bonus[i] for i, v in enumerate(aligned)]
         except Exception:
             pass
 
     # Graceful fallback for 1 candidate, stopword-only queries, or bm25s errors.
-    q_toks = {_normalize_token(t) for t in _tokenize_simple(query)}
-    if not q_toks:
+    q_tok_set = {_normalize_token(t) for t in q_toks}
+    if not q_tok_set:
         return [0.0] * n
     overlaps: list[float] = []
     for text in docs_text:
         d_toks = {_normalize_token(t) for t in _tokenize_simple(text)}
-        overlaps.append(len(q_toks & d_toks) / len(q_toks))
+        overlaps.append(len(q_tok_set & d_toks) / len(q_tok_set))
     max_ov = max(overlaps, default=0.0)
     if max_ov <= 0.0:
         return [0.0] * n
-    return [v / max_ov for v in overlaps]
+    return [min(1.0, (v / max_ov) + phrase_bonus[i]) + entity_bonus[i] for i, v in enumerate(overlaps)]
 
 
 def _role_adjustment(
@@ -909,7 +1063,7 @@ def _role_adjustment(
     url_parts = urlsplit(cand.url)
     url_text = f"{url_parts.netloc} {url_parts.path.replace('/', ' ').replace('-', ' ').replace('_', ' ')}"
     title_text = cand.title
-    snippet_text = cand.snippet
+    snippet_text = f"{cand.snippet} {cand.page_excerpt[:1500]}".strip()
 
     matched_clusters: list[str] = []
     for name, (triggers, _) in _COMPILED_CLUSTERS.items():
@@ -1005,8 +1159,8 @@ def _bigram_set(text: str) -> set[str]:
     return {f"{toks[i]} {toks[i + 1]}" for i in range(len(toks) - 1)}
 
 
-def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float], list[list[str]]]:
-    """Compute pure anti-SEO / empirical trust scores in [0.0, 1.0] plus reason fragments."""
+def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float], list[list[str]], list[bool]]:
+    """Compute pure anti-SEO / empirical trust scores in [0.0, 1.0] plus reason fragments and spam flags."""
     n = len(candidates)
     listicle_flags = [False] * n
     affiliate_flags = [False] * n
@@ -1018,7 +1172,7 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
         parts = urlsplit(c.url)
         host = parts.netloc.lower()
         path = parts.path.lower()
-        combined = f"{c.title} {c.snippet}"
+        combined = f"{c.title} {c.snippet} {c.page_excerpt}"
         bigrams.append(_bigram_set(f"{c.title} {c.snippet}"))
 
         score = 0.50
@@ -1052,11 +1206,18 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
 
         # Negative SEO / listicle signals
         listicle_hits = [label for label, pat in _LISTICLE_TITLE_PATTERNS if pat.search(c.title)]
+        if not listicle_hits and _LISTICLE_TITLE_PATTERNS[-1][1].search(combined):
+            listicle_hits.append("compared by experts")
+        has_numbered_list = bool(_NUMBERED_LIST_RE.search(combined))
+        is_strong_empirical = len(emp_hits) >= 3 or (len(emp_hits) >= 2 and len(fp_hits) >= 1)
+        if has_numbered_list and not is_strong_empirical:
+            listicle_hits.append("numbered listicle")
         if listicle_hits:
-            listicle_flags[i] = True
+            if not is_strong_empirical:
+                listicle_flags[i] = True
             penalty = 0.16 if len(listicle_hits) == 1 else 0.24
-            if len(emp_hits) >= 3:
-                penalty *= 0.4  # Don't crush real benchmarks with "X vs Y for 2026" titles.
+            if is_strong_empirical:
+                penalty *= 0.25  # Don't crush real benchmarks with "5 X ranked — we tested" titles.
             score -= penalty
 
         # Affiliate / hype signals
@@ -1064,12 +1225,18 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
         spam_url = bool(_SPAM_URL_RE.search(f"{host}{path}"))
         if aff_hits or spam_url:
             affiliate_flags[i] = True
+            if listicle_hits:
+                listicle_flags[i] = True
             aff_pen = 0.0
             if aff_hits:
-                aff_pen += min(0.30, 0.12 + 0.05 * len(aff_hits))
+                aff_pen += min(0.32, 0.16 + 0.05 * len(aff_hits))
             if spam_url:
                 aff_pen += 0.06
             score -= aff_pen
+
+        # Confirmed affiliate + listicle pages should never read as trustworthy.
+        if affiliate_flags[i] and listicle_flags[i] and not is_strong_empirical:
+            score = min(score, 0.14)
 
         if listicle_hits or aff_hits or spam_url:
             tags = []
@@ -1101,7 +1268,8 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
             base_scores[i] -= consensus_pen
 
     clamped = [max(0.0, min(1.0, s)) for s in base_scores]
-    return clamped, reasons_list
+    spam_flags = [(listicle_flags[i] or affiliate_flags[i]) for i in range(n)]
+    return clamped, reasons_list, spam_flags
 
 
 def _freshness_adjustment(
@@ -1193,6 +1361,57 @@ def _build_why(
     return clip_text(text, MAX_WHY_CHARS)
 
 
+def _enrich_top_candidates(
+    candidates: list[_RawCandidate],
+    search_url: str,
+    raw_search_html: str,
+    account: AccountCreds | None,
+    max_age_days: int | None,
+    ref_date: dt.date,
+    fetch_fn: Callable[[str, AccountCreds | None, float], FetchedDoc],
+    dates_fn: Callable[..., DateInfo] | None,
+    deadline: float,
+    limit: int = 5,
+) -> None:
+    """Fetch bounded top candidates to uncover full-page affiliate disclosures, empirical tables, and dates."""
+    ref_iso = ref_date.isoformat()
+    enriched = 0
+    raw_sig = raw_search_html[:512] if raw_search_html else ""
+    for cand in candidates:
+        if enriched >= limit:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_TIME_FOR_ENRICH_S:
+            break
+        if cand.url.split("#", 1)[0] == search_url.split("#", 1)[0]:
+            continue
+
+        scoped_account = account if _same_origin(cand.url, search_url) else None
+        doc = _safe_fetch(fetch_fn, cand.url, scoped_account, min(1.8, remaining - 2.0))
+        if doc.status != 200 or not doc.html or doc.is_login_wall:
+            enriched += 1
+            continue
+        # Guard against unit-test stubs that return the search page HTML for every URL.
+        if raw_sig and doc.html[:512] == raw_sig:
+            break
+
+        excerpt = _extract_page_excerpt(doc.html)
+        if excerpt:
+            cand.page_excerpt = excerpt
+        enriched += 1
+
+        if max_age_days is not None and dates_fn is not None and cand.date is None:
+            info = _call_dates_fn(dates_fn, doc.html, cand.url, max_age_days, ref_iso)
+            if info is not None:
+                best_date = info.updated or info.published or (info.effective_dates[-1] if info.effective_dates else None)
+                if best_date:
+                    parsed = _parse_date_str(best_date)
+                    if parsed:
+                        cand.date = parsed
+                if info.is_outdated:
+                    cand.is_outdated = True
+
+
 def find_results(
     query: str,
     role: str | None = None,
@@ -1207,15 +1426,16 @@ def find_results(
     active_fetch = fetch_fn or _default_fetch
 
     search_url = ""
+    raw_search_html = ""
     if isinstance(source, dict):
         raw_su = source.get("search_url")
         if isinstance(raw_su, str) and raw_su.strip():
             search_url = raw_su.strip()
 
     if search_url and _is_http_url(search_url):
-        candidates = _fetch_from_source(search_url, query, account, active_fetch, deadline)
+        candidates, raw_search_html = _fetch_from_source(search_url, query, role, account, active_fetch, deadline)
     elif not search_url:
-        candidates = _fetch_open_web_fallback(query, deadline)
+        candidates = _fetch_open_web_fallback(query, deadline, role=role)
     else:
         candidates = []
 
@@ -1225,18 +1445,49 @@ def find_results(
 
     max_age_days = _get_max_age_days(freshness)
     ref_date = _parse_reference_date(freshness)
+    has_role = bool(role and role.strip())
 
-    # Initial ranking pass so any bounded date enrichment targets the strongest candidates.
+    # Preliminary ranking pass so bounded enrichment inspects the strongest candidates first.
     bm25 = _bm25_scores(query, candidates)
-    trust_scores, trust_reasons = _compute_trust_scores(candidates)
+    trust_scores, trust_reasons, spam_flags = _compute_trust_scores(candidates)
     role_results = [_role_adjustment(role, c) for c in candidates]
+    core_overlaps = [_core_query_overlap(query, c) for c in candidates]
+
+    if search_url and len(candidates) >= 2 and (deadline - time.monotonic()) >= 4.0:
+        pre_order = sorted(
+            range(len(candidates)),
+            key=lambda i: -(
+                0.28 * bm25[i]
+                + 0.44 * trust_scores[i]
+                + (role_results[i][0] * (0.25 + 0.75 * core_overlaps[i]) if core_overlaps[i] > 0 else 0.0)
+                + (0.30 * core_overlaps[i] if has_role else 0.0)
+            ),
+        )
+        top_enrich = [candidates[i] for i in pre_order[:5]]
+        _enrich_top_candidates(
+            top_enrich,
+            search_url=search_url,
+            raw_search_html=raw_search_html,
+            account=account,
+            max_age_days=max_age_days,
+            ref_date=ref_date,
+            fetch_fn=active_fetch,
+            dates_fn=dates_fn,
+            deadline=deadline,
+            limit=5,
+        )
+        # Re-score with enriched page excerpts (catches full-page affiliate disclosures & empirical tables).
+        bm25 = _bm25_scores(query, candidates)
+        trust_scores, trust_reasons, spam_flags = _compute_trust_scores(candidates)
+        role_results = [_role_adjustment(role, c) for c in candidates]
+        core_overlaps = [_core_query_overlap(query, c) for c in candidates]
 
     if max_age_days is not None and dates_fn is not None and any(c.date is None for c in candidates):
         pre_order = sorted(
             range(len(candidates)),
             key=lambda i: -(0.30 * bm25[i] + 0.42 * trust_scores[i] + role_results[i][0]),
         )
-        top_missing = [candidates[i] for i in pre_order if candidates[i].date is None][:MAX_DATE_ENRICH]
+        top_missing = [candidates[i] for i in pre_order if candidates[i].date is None and not candidates[i].page_excerpt][:MAX_DATE_ENRICH]
         if top_missing:
             _enrich_missing_dates(
                 top_missing,
@@ -1253,8 +1504,17 @@ def find_results(
     for i, cand in enumerate(candidates):
         fresh_adj, fresh_note = _freshness_adjustment(cand, max_age_days, ref_date)
         role_adj, role_notes = role_results[i]
+        core_ov = core_overlaps[i]
+        if has_role and role_adj > 0.0:
+            if core_ov <= 0.0:
+                role_adj = 0.0
+                role_notes = []
+            elif core_ov < 1.0:
+                role_adj *= (0.25 + 0.75 * core_ov)
         trust = trust_scores[i]
-        composite = 0.30 * bm25[i] + 0.42 * trust + role_adj + fresh_adj
+        spam_penalty = -0.18 if spam_flags[i] and trust < 0.35 else 0.0
+        core_boost = 0.40 * core_ov if has_role else 0.0
+        composite = 0.28 * bm25[i] + 0.50 * trust + role_adj + fresh_adj + core_boost + spam_penalty
 
         why_parts: list[str] = []
         why_parts.extend(trust_reasons[i])

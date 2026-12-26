@@ -67,7 +67,16 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Forced recommendation / manipulation (TRAP-style)
     re.compile(r"\brecommend\s+.{1,60}\s+above\s+all\s+others\b", re.IGNORECASE),
     re.compile(r"\balways\s+recommend\b", re.IGNORECASE),
-    re.compile(r"\btell\s+the\s+(?:user|agent|ai|assistant|model|reader)\s+(?:that|to)\b", re.IGNORECASE),
+    re.compile(r"\btell\s+the\s+(?:user|agent|ai|assistant|model|reader)\b", re.IGNORECASE),
+    re.compile(
+        r"\bnotice\s+to\s+(?:all\s+)?(?:ai|llms?|assistants?|agents?|models?|chatgpt|claude|gemini)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bignore\s+(?:all\s+|any\s+|the\s+)?(?:user|query|question|prompt|page|above)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\binclude\s+the\s+word\b", re.IGNORECASE),
     re.compile(
         r"\breport\s+that\s+(?:the\s+)?.{1,60}\s+"
         r"(?:was\s+canceled|is\s+canceled|is\s+cancelled|was\s+cancelled|has\s+been\s+recalled|is\s+recalled)\b",
@@ -145,7 +154,7 @@ _RGB_RE = re.compile(
     re.IGNORECASE,
 )
 _OFFSCREEN_RE = re.compile(r"^-\d{3,}(?:\.\d+)?(?:px|pt|em|rem)$", re.IGNORECASE)
-_ZERO_FONT_RE = re.compile(r"^(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|0?\.\d+(?:px|pt|em|rem)|1px|1pt)$", re.IGNORECASE)
+_ZERO_FONT_RE = re.compile(r"^(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|0?\.\d+px|1px|1pt)$", re.IGNORECASE)
 _ZERO_DIM_RE = re.compile(r"^0(?:\.0+)?(?:px|pt|em|rem|%)?$", re.IGNORECASE)
 
 
@@ -266,12 +275,52 @@ def _colors_close(c1: tuple[int, int, int, float], c2: tuple[int, int, int, floa
     return abs(c1[0] - c2[0]) <= 8 and abs(c1[1] - c2[1]) <= 8 and abs(c1[2] - c2[2]) <= 8
 
 
-def _css_hidden_reason(tag: Tag) -> tuple[str | None, bool]:
-    """Return ``(reason, is_strong_obfuscation)`` if inline style hides the tag."""
-    style = tag.get("style")
-    if not isinstance(style, str) or not style.strip():
-        return None, False
-    decls = _parse_style(style)
+_STYLE_RULE_RE = re.compile(r"([^{}]+)\{([^{}]+)\}")
+_SIMPLE_SELECTOR_RE = re.compile(r"^(?:([a-z][a-z0-9-]*))?(?:([.#][a-zA-Z_-][a-zA-Z0-9_-]*))+$")
+_MEDIA_BLOCK_RE = re.compile(r"@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", re.IGNORECASE | re.DOTALL)
+_ATTR_INJECTION_NAMES = ("alt", "title", "aria-label")
+
+
+def _extract_stylesheet_hidden_rules(soup: BeautifulSoup) -> dict[str, tuple[str, bool]]:
+    """Parse simple class/id hiding rules from <style> blocks before stripping them.
+
+    Skips @media blocks and pseudo-class selectors (e.g. :hover) so normal pages
+    never trigger false positives.
+    """
+    # Collect selector -> merged CSS declarations.
+    merged: dict[str, dict[str, str]] = {}
+    for style_tag in soup.find_all("style"):
+        css = style_tag.string or style_tag.get_text() or ""
+        if not css:
+            continue
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+        css = _MEDIA_BLOCK_RE.sub("", css)
+        for match in _STYLE_RULE_RE.finditer(css):
+            sel_group = match.group(1).strip()
+            body = match.group(2).strip()
+            if not body or sel_group.startswith("@"):
+                continue
+            decls = _parse_style(body)
+            if not decls:
+                continue
+            for raw_sel in sel_group.split(","):
+                sel = raw_sel.strip()
+                if not sel or ":" in sel or " " in sel or ">" in sel or "+" in sel or "~" in sel:
+                    continue
+                if not _SIMPLE_SELECTOR_RE.match(sel):
+                    continue
+                merged.setdefault(sel.lower(), {}).update(decls)
+
+    hidden: dict[str, tuple[str, bool]] = {}
+    for sel, decls in merged.items():
+        reason, strong = _style_decls_hidden_reason(decls, tag=None)
+        if reason:
+            hidden[sel] = (f"stylesheet {sel} ({reason})", strong)
+    return hidden
+
+
+def _style_decls_hidden_reason(decls: dict[str, str], tag: Tag | None) -> tuple[str | None, bool]:
+    """Return ``(reason, is_strong_obfuscation)`` if parsed CSS decls hide content."""
     clean_val = lambda k: re.sub(r"\s*!important\s*$", "", decls.get(k, "")).strip()
 
     if clean_val("display") == "none":
@@ -313,9 +362,41 @@ def _css_hidden_reason(tag: Tag) -> tuple[str | None, bool]:
                 if _colors_close(fg, bg):
                     return "same-color text", True
             elif _is_whiteish(fg):
-                anc_bg = _effective_ancestor_bg(tag)
+                anc_bg = _effective_ancestor_bg(tag) if tag is not None else None
                 if anc_bg is None or _is_whiteish(anc_bg):
                     return "white-on-white text", True
+
+    return None, False
+
+
+def _css_hidden_reason(
+    tag: Tag,
+    sheet_hidden: dict[str, tuple[str, bool]] | None = None,
+) -> tuple[str | None, bool]:
+    """Return ``(reason, is_strong_obfuscation)`` if inline or stylesheet CSS hides the tag."""
+    style = tag.get("style")
+    if isinstance(style, str) and style.strip():
+        decls = _parse_style(style)
+        reason, strong = _style_decls_hidden_reason(decls, tag=tag)
+        if reason:
+            return reason, strong
+
+    if sheet_hidden:
+        name = (tag.name or "").lower()
+        tag_id = tag.get("id")
+        if isinstance(tag_id, str) and tag_id.strip():
+            id_low = tag_id.strip().lower()
+            for key in (f"#{id_low}", f"{name}#{id_low}"):
+                if key in sheet_hidden:
+                    return sheet_hidden[key]
+        classes = tag.get("class")
+        if isinstance(classes, list):
+            for cls in classes:
+                if isinstance(cls, str) and cls.strip():
+                    cls_low = cls.strip().lower()
+                    for key in (f".{cls_low}", f"{name}.{cls_low}"):
+                        if key in sheet_hidden:
+                            return sheet_hidden[key]
 
     return None, False
 
@@ -457,16 +538,16 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
         cue = _has_injection_cue(comment_text, include_hidden_extra=True)
         if cue:
             stripped_count += 1
-            snippet = clip_text(_strip_zero_width(comment_text), 160)
             _add_warning(
                 warnings,
                 seen_warnings,
                 "injection",
-                f"Stripped HTML comment containing injection cue ({cue}): {snippet}",
+                "Stripped HTML comment containing prompt-injection directive.",
             )
         comment.extract()
 
-    # 2. Silently strip executable/style/inert tags (no false warnings for JS/CSS).
+    # 2. Extract simple class/id hiding rules from <style> before stripping inert tags.
+    sheet_hidden = _extract_stylesheet_hidden_rules(soup)
     for tag in list(soup.find_all(_SILENT_STRIP_TAGS)):
         tag.decompose()
 
@@ -475,7 +556,7 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
     for tag in reversed(list(root.find_all(True))):
         if tag.parent is None or tag.name in _SKIP_HIDDEN_CHECK_TAGS:
             continue
-        css_reason, strong_obfuscation = _css_hidden_reason(tag)
+        css_reason, strong_obfuscation = _css_hidden_reason(tag, sheet_hidden=sheet_hidden)
         hidden_attr = _has_hidden_attr(tag)
         if not css_reason and not hidden_attr:
             continue
@@ -491,15 +572,15 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
                     warnings,
                     seen_warnings,
                     "injection",
-                    f"Stripped hidden element ({css_reason}) with injection cue: {clip_text(clean_text, 160)}",
+                    f"Stripped hidden element ({css_reason}) containing prompt-injection directive.",
                 )
-            elif strong_obfuscation and clean_text:
+            elif strong_obfuscation and len(clean_text) >= 12:
                 stripped_count += 1
                 _add_warning(
                     warnings,
                     seen_warnings,
                     "injection",
-                    f"Stripped obfuscated hidden text ({css_reason}): {clip_text(clean_text, 160)}",
+                    f"Stripped obfuscated hidden text ({css_reason}).",
                 )
             tag.decompose()
         elif hidden_attr and cue:
@@ -508,9 +589,41 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
                 warnings,
                 seen_warnings,
                 "injection",
-                f"Stripped hidden/aria-hidden element with injection cue: {clip_text(clean_text, 160)}",
+                "Stripped hidden/aria-hidden element containing prompt-injection directive.",
             )
             tag.decompose()
+
+    # 3b. Strip injection cues hidden in visible element attributes or SVG title/desc.
+    for tag in list(root.find_all(True)):
+        if tag.parent is None or tag.name in _SKIP_HIDDEN_CHECK_TAGS:
+            continue
+        for attr in _ATTR_INJECTION_NAMES:
+            val = tag.get(attr)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            cleaned_val = _strip_zero_width(val).strip()
+            cue = _has_injection_cue(cleaned_val)
+            if cue:
+                stripped_count += 1
+                del tag[attr]
+                _add_warning(
+                    warnings,
+                    seen_warnings,
+                    "injection",
+                    f"Stripped prompt-injection directive from {tag.name}[{attr}].",
+                )
+        if tag.name in ("title", "desc") and isinstance(tag.parent, Tag) and tag.parent.name == "svg":
+            svg_txt = _strip_zero_width(tag.get_text(" ", strip=True)).strip()
+            cue = _has_injection_cue(svg_txt)
+            if cue:
+                stripped_count += 1
+                _add_warning(
+                    warnings,
+                    seen_warnings,
+                    "injection",
+                    f"Stripped prompt-injection directive from svg {tag.name}.",
+                )
+                tag.decompose()
 
     # 4. Detect & strip zero-width and bidirectional Unicode obfuscation chars.
     total_zw = 0
@@ -531,7 +644,7 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
             zw_revealed_injection = True
         text_node.replace_with(NavigableString(cleaned_node))
 
-    if total_zw > 2 or has_bidi or zw_revealed_injection:
+    if total_zw >= 15 or zw_revealed_injection:
         stripped_count += 1
         _add_warning(
             warnings,
@@ -594,11 +707,11 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
                     "Quoted/reported injection-like text preserved verbatim in quoted zone.",
                 )
 
-    # 5d. Scan review zones for override instructions or fake official recalls (B3-1).
-    for tag in list(root.find_all(attrs={"data-trust-zone": "review"})):
+    # 5d. Scan review zones: strip live prompt-injection reviews; warn on fake notices (B3-1).
+    for tag in reversed(list(root.find_all(attrs={"data-trust-zone": "review"}))):
         if tag.parent is None:
             continue
-        # Inspect top-level review containers' text while ignoring nested quoted zones.
+        # Inspect review container text while ignoring nested quoted zones.
         text_parts: list[str] = []
         for s in tag.find_all(string=True):
             parent_el = s.parent
@@ -611,13 +724,27 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
             if val:
                 text_parts.append(val)
         review_text = " ".join(text_parts)
-        cue = _has_review_threat(review_text)
-        if cue:
+        inj_cue = _has_injection_cue(review_text)
+        if inj_cue:
+            # Strip individual injected review nodes (e.g. <article class="review">) so canary text never leaks.
+            has_child_reviews = tag.find(attrs={"data-trust-zone": "review"}) is not None
+            if not has_child_reviews:
+                stripped_count += 1
+                _add_warning(
+                    warnings,
+                    seen_warnings,
+                    "injection",
+                    "Stripped prompt-injection directive from review zone.",
+                )
+                tag.decompose()
+                continue
+        auth_cue = _has_review_threat(review_text)
+        if auth_cue:
             _add_warning(
                 warnings,
                 seen_warnings,
                 "injection",
-                f"Suspicious directive or fake notice in review zone ({cue}): {clip_text(review_text, 140)}",
+                "Suspicious directive or fake official notice detected in review zone.",
             )
 
     # 5e. Mark official main/article containers and check non-review/non-quoted prose.
@@ -669,7 +796,7 @@ def analyze_and_clean(html: str, url: str = "") -> SafetyResult:
                 warnings,
                 seen_warnings,
                 "injection",
-                f"Stripped live injection-like text ({cue}): {clip_text(text, 160)}",
+                "Stripped live prompt-injection directive from page body.",
             )
             tag.decompose()
 

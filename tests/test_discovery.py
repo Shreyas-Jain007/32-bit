@@ -278,6 +278,7 @@ class TestDiscovery(unittest.TestCase):
             k: v for k, v in os.environ.items()
             if k not in ("BRAVE_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY")
         }
+        clean_env["OPEN_WEB_FALLBACK"] = "0"
         with mock.patch.dict(os.environ, clean_env, clear=True):
             self.assertEqual(find_results(query="anything"), [])
 

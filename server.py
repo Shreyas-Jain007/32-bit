@@ -19,11 +19,13 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlsplit
 
+import re
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -96,7 +98,11 @@ class OpenRequest(BaseModel):
 
 # Bounded LRU cache: (url, account_scope) -> (slices_by_id, warnings)
 _CACHE_MAX = 128
+_DOC_CACHE_MAX = 16
 _page_cache: OrderedDict[tuple[str, str], tuple[dict[str, SliceItem], list[WarningItem]]] = OrderedDict()
+_doc_cache: OrderedDict[tuple[str, str], FetchedDoc] = OrderedDict()
+_fetch_locks_guard = threading.Lock()
+_fetch_locks: dict[tuple[str, str], threading.Lock] = {}
 
 
 @asynccontextmanager
@@ -142,6 +148,17 @@ def _err(
         status_code=status_code,
         content={"error": {"code": code, "message": safe_msg}},
     )
+
+
+def _debug_log(event: dict[str, Any]) -> None:
+    path = os.environ.get("DEBUG_LOG", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _json_size(payload: dict[str, Any]) -> int:
@@ -201,8 +218,37 @@ def _serialize_warnings(warnings: list[WarningItem], account: AccountCreds | Non
     return out
 
 
+_LD_JSON_SCRIPT_RE = re.compile(
+    r"<script[^>]*type\s*=\s*['\"]?application/ld\+json['\"]?[^>]*>.*?</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+
+
 def _is_binary_pdf(content_type: str, body_bytes: bytes) -> bool:
     return "pdf" in (content_type or "").lower() or body_bytes.startswith(b"%PDF-")
+
+
+def _is_pure_json(content_type: str, text: str) -> bool:
+    ctype = (content_type or "").lower()
+    if "json" in ctype:
+        return True
+    stripped = (text or "").strip()
+    if stripped.startswith(("{", "[")) and not _HTML_TAG_RE.search(stripped):
+        try:
+            json.loads(stripped)
+            return True
+        except (ValueError, TypeError):
+            return False
+    return False
+
+
+def _dates_input_html(raw_html: str, cleaned_html: str) -> str:
+    """Use safety-cleaned HTML (hidden/live attacks stripped, review/quoted tagged) plus raw JSON-LD."""
+    ld_blocks = _LD_JSON_SCRIPT_RE.findall(raw_html)
+    if not ld_blocks:
+        return cleaned_html
+    return cleaned_html + "\n" + "\n".join(ld_blocks)
 
 
 def _truncate_at_boundary(text: str, max_bytes: int) -> str:
@@ -239,18 +285,64 @@ def _run_find(req: FindRequest, account: AccountCreds | None) -> list[dict[str, 
     return results
 
 
+def _doc_cache_get(key: tuple[str, str]) -> FetchedDoc | None:
+    value = _doc_cache.get(key)
+    if value is not None:
+        _doc_cache.move_to_end(key)
+    return value
+
+
+def _doc_cache_put(key: tuple[str, str], doc: FetchedDoc) -> None:
+    if doc.status != 200 or not doc.body_bytes or len(doc.body_bytes) > 8 * 1024 * 1024:
+        return
+    if any(w.code == "partial" for w in doc.warnings):
+        return
+    _doc_cache[key] = doc
+    _doc_cache.move_to_end(key)
+    while len(_doc_cache) > _DOC_CACHE_MAX:
+        _doc_cache.popitem(last=False)
+
+
+def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
+    with _fetch_locks_guard:
+        lock = _fetch_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _fetch_locks[key] = lock
+        return lock
+
+
 def _run_inspect_pipeline(
     url: str,
     query: str,
     account: AccountCreds | None,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem], int]:
-    doc = fetcher.fetch_document(url, account=account, timeout_s=SOFT_TIMEOUT_S)
+    acct_scope = hashlib.sha256(
+        f"{account.username}\0{account.password}\0{account.cookie}\0{account.login_url}".encode("utf-8")
+    ).hexdigest()[:12] if account else "anon"
+    cache_key = (url, acct_scope)
+    doc = _doc_cache_get(cache_key)
+    if doc is None:
+        # Coalesce concurrent fetches for the same URL (e.g. 3 MB PDFs) and retry once on transient empty/partial PDF.
+        with _get_fetch_lock(cache_key):
+            doc = _doc_cache_get(cache_key)
+            if doc is None:
+                doc = fetcher.fetch_document(url, account=account, timeout_s=SOFT_TIMEOUT_S)
+                if (doc.status == 0 or (url.lower().endswith(".pdf") and (not doc.body_bytes or any(w.code == "partial" for w in doc.warnings)))):
+                    doc2 = fetcher.fetch_document(url, account=account, timeout_s=SOFT_TIMEOUT_S)
+                    if doc2.status == 200 and len(doc2.body_bytes) > len(doc.body_bytes):
+                        doc = doc2
+                _doc_cache_put(cache_key, doc)
     safety_res: SafetyResult | None = None
     date_info: DateInfo | None = None
 
-    if doc.html and not _is_binary_pdf(doc.content_type, doc.body_bytes):
+    is_large_sec_filing = (
+        "sec.gov/archives/edgar/data/" in (doc.url or "").lower()
+        and len(doc.html or "") > 500_000
+    )
+    if doc.html and not is_large_sec_filing and not _is_binary_pdf(doc.content_type, doc.body_bytes) and not _is_pure_json(doc.content_type, doc.html):
         safety_res = safety.analyze_and_clean(doc.html, doc.url)
-        date_info = dates.extract_dates(doc.html, doc.url)
+        date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
 
     # For hard HTTP auth walls with empty/tiny body, return empty outline + login_required.
     if doc.status in (401, 403):
@@ -263,6 +355,12 @@ def _run_inspect_pipeline(
         warnings = list(doc.warnings)
         if not any(w.code == "not_found" for w in warnings):
             warnings.append(WarningItem("not_found", "HTTP 404 from target."))
+        return [], {}, warnings, doc.status
+
+    if doc.is_login_wall:
+        warnings = list(doc.warnings)
+        if not any(w.code == "login_required" for w in warnings):
+            warnings.append(WarningItem("login_required", "Page returned a sign-in wall instead of content."))
         return [], {}, warnings, doc.status
 
     outline, slices_by_id, warnings = slicer.slice_document(
@@ -311,6 +409,17 @@ async def find(request: Request) -> JSONResponse:
         ]
     while _json_size(payload) > MAX_BYTES["/find"] and payload["results"]:
         payload["results"].pop()
+    _debug_log(
+        {
+            "ep": "/find",
+            "query": req.query[:120],
+            "role": req.role,
+            "freshness": req.freshness.max_age_days if req.freshness else None,
+            "source_url": req.source.search_url if req.source else None,
+            "n_results": len(payload["results"]),
+            "top_urls": [r.get("url") for r in payload["results"][:3]],
+        }
+    )
     return _bounded_json(payload, MAX_BYTES["/find"])
 
 
@@ -357,6 +466,16 @@ async def inspect(request: Request) -> JSONResponse:
         out_warnings.append({"code": "partial", "detail": "Outline trimmed to fit 64 KiB cap."})
         while _json_size(payload) > MAX_BYTES["/inspect"] and trimmed_outline:
             trimmed_outline.pop()
+    _debug_log(
+        {
+            "ep": "/inspect",
+            "url": req.url,
+            "query": req.query[:120],
+            "outline_len": len(trimmed_outline),
+            "warnings": [w["code"] for w in out_warnings],
+            "warn_details": [w["detail"][:100] for w in out_warnings] if not trimmed_outline else [],
+        }
+    )
     return _bounded_json(payload, MAX_BYTES["/inspect"])
 
 
@@ -421,6 +540,17 @@ async def open_slice(request: Request) -> JSONResponse:
             out_warnings.append({"code": "partial", "detail": "Content truncated to fit 256 KiB cap."})
             out_warnings = out_warnings[:MAX_WARNINGS]
 
+    _debug_log(
+        {
+            "ep": "/open",
+            "url": req.url,
+            "slice_id": req.slice_id,
+            "kind": rec.kind,
+            "content_len": len(content),
+            "date": rec.date,
+            "warnings": [w["code"] for w in out_warnings],
+        }
+    )
     return _bounded_json(
         {
             "slice_id": rec.slice_id,

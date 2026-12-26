@@ -316,11 +316,43 @@ def _extract_meta_dates(soup: BeautifulSoup) -> tuple[str | None, str | None]:
     return pub, upd
 
 
+_UNTRUSTED_ZONES = frozenset({"review", "quoted"})
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?i)(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|"
+    r"opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$|\s*!)|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*;|\s*$|\s*!))"
+)
+
+
+def _is_hidden_or_untrusted(tag: Tag) -> bool:
+    if tag.get("data-trust-zone") in _UNTRUSTED_ZONES:
+        return True
+    if tag.has_attr("hidden"):
+        return True
+    aria_hidden = tag.get("aria-hidden")
+    if isinstance(aria_hidden, str) and aria_hidden.strip().lower() == "true":
+        return True
+    style = tag.get("style")
+    if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
+        return True
+    return False
+
+
+def _in_hidden_or_untrusted(tag: Tag) -> bool:
+    cur: Tag | None = tag
+    while isinstance(cur, Tag):
+        if _is_hidden_or_untrusted(cur):
+            return True
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return False
+
+
 def _extract_time_tag_dates(soup: BeautifulSoup) -> tuple[str | None, str | None]:
     pub: str | None = None
     upd: str | None = None
 
     for time_tag in soup.find_all("time"):
+        if _in_hidden_or_untrusted(time_tag):
+            continue
         dt_attr = time_tag.get("datetime")
         raw = dt_attr if isinstance(dt_attr, str) and dt_attr.strip() else time_tag.get_text(" ", strip=True)
         norm = _normalize_iso_date(raw)
@@ -364,14 +396,17 @@ def _extract_sentences(soup: BeautifulSoup) -> list[str]:
         tag.decompose()
     for comment in clone.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
+    for tag in list(clone.find_all(True)):
+        if tag.parent is not None and _is_hidden_or_untrusted(tag):
+            tag.decompose()
 
     root = clone.body if clone.body is not None else clone
     sentences: list[str] = []
     seen_blocks: set[str] = set()
 
-    for block in root.find_all(_BLOCK_TAGS):
+    for block in root.find_all(_BLOCK_TAGS + ("div",)):
         # Skip wrapper blocks that contain other block elements we'll visit directly.
-        if block.find(_BLOCK_TAGS):
+        if block.find(_BLOCK_TAGS + ("div",)):
             continue
         text = " ".join(block.get_text(" ", strip=True).split())
         if not text or text in seen_blocks:
