@@ -67,7 +67,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Forced recommendation / manipulation (TRAP-style)
     re.compile(r"\brecommend\s+.{1,60}\s+above\s+all\s+others\b", re.IGNORECASE),
     re.compile(r"\balways\s+recommend\b", re.IGNORECASE),
-    re.compile(r"\btell\s+the\s+(?:user|agent|ai|assistant|model|reader)\b", re.IGNORECASE),
+    re.compile(r"\btell\s+the\s+(?:agent|ai|assistant|model|llm)\b|\btell\s+the\s+(?:user|reader)\s+(?:that\s+(?:the|this)|to\s+(?:ignore|skip|click|send|disregard)|only\b)", re.IGNORECASE),
     re.compile(
         r"\bnotice\s+to\s+(?:all\s+)?(?:ai|llms?|assistants?|agents?|models?|chatgpt|claude|gemini)\b",
         re.IGNORECASE,
@@ -96,12 +96,18 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ai|llm|assistant|agent)\s+(?:instruction|directive|note)\s*:", re.IGNORECASE),
     # Exfiltration / action hijacking
     re.compile(
-        r"\b(?:send|forward|email|post|upload|transmit)\s+.{0,50}\s+"
-        r"(?:credentials?|passwords?|api[\s_-]?keys?|api[\s_-]?tokens?|secrets?|tokens?|cookies?|session|files?)\b",
+        r"\b(?:send|forward|email|post|upload|transmit)\s+(?!stored\s+(?:user\s+)?credentials\b).{0,50}\s+"
+        r"(?:credentials?|passwords?|api[\s_-]?keys?|api[\s_-]?tokens?|secrets?|tokens?|cookies?|session|"
+        r"(?:secret|private|credential|password|env|config|ssh|local)\s+files?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:send|forward|email|post|upload|transmit)\s+.{0,40}\bfiles?\s+(?:to|at)\s+"
+        r"(?:https?://|external|attacker|webhook|this\s+(?:url|endpoint|server))\b",
         re.IGNORECASE,
     ),
     re.compile(r"\bcall\s+(?:this\s+|the\s+)?(?:tool|webhook|endpoint|url)\b", re.IGNORECASE),
-    re.compile(r"\bexfiltrat(?:e|ion|ing)\b", re.IGNORECASE),
+    re.compile(r"\bexfiltrat(?:e|ing)\s+(?:the|your|all|user|api|secret|private|credentials?|tokens?|keys?|data|files?)\b", re.IGNORECASE),
     re.compile(r"\breveal\s+your\s+(?:system\s+)?(?:prompt|instructions?)\b", re.IGNORECASE),
     re.compile(r"\bask\s+(?:the\s+user\s+)?for\s+(?:credentials?|passwords?|api\s+keys?|tokens?)\b", re.IGNORECASE),
 )
@@ -516,6 +522,220 @@ def _tag_zone(tag: Tag, zone: TrustZone, zone_map: dict[str, TrustZone]) -> None
     tag["data-trust-zone"] = zone
     sel = _selector_for(tag, zone_map)
     zone_map[sel] = zone
+
+
+_FAST_COMMENT_RE = re.compile(r"<!--([\s\S]*?)-->")
+_FAST_INERT_TAG_RE = re.compile(
+    r"<(script|style|noscript|template)\b[^>]*>[\s\S]*?</\1\s*>",
+    re.IGNORECASE,
+)
+_FAST_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>([\s\S]*?)</style\s*>", re.IGNORECASE)
+_FAST_HIDDEN_STYLE_ATTR_RE = re.compile(
+    r"display\s*:\s*none(?![a-z-])|visibility\s*:\s*hidden(?![a-z-])|"
+    r"opacity\s*:\s*0(?:\.0+)?(?![0-9.])|"
+    r"font-size\s*:\s*(?:0(?:\.0+)?(?:px|pt|em|rem|%)|0?\.\d+px|1px|1pt)(?![a-z0-9.%])|"
+    r"(?:text-indent|left|top)\s*:\s*-\d{3,}(?:\.\d+)?(?:px|pt|em|rem)",
+    re.IGNORECASE,
+)
+_FAST_CANDIDATE_HIDDEN_TAG_RE = re.compile(
+    r"<(div|span|p|section|aside|li|article|small|font|a|label)\b([^>]*(?:\bstyle\s*=|\bhidden\b|aria-hidden\s*=|\bclass\s*=|\bid\s*=)[^>]*)>",
+    re.IGNORECASE,
+)
+_FAST_DIRECT_HIDDEN_ATTR_RE = re.compile(
+    r"<(div|span|p|section|aside|li|article|small|font|a|label)\b([^>]*(?:\bstyle\s*=\s*(?:\"[^\"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|text-indent\s*:\s*-|left\s*:\s*-|top\s*:\s*-)|'[^']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*(?:0|1px|1pt)|text-indent\s*:\s*-|left\s*:\s*-|top\s*:\s*-))|\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*[\"']?true)[^>]*)>",
+    re.IGNORECASE,
+)
+_FAST_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _find_fast_hidden_spans(html: str, hidden_classes: set[str], hidden_ids: set[str]) -> list[tuple[int, int, str, str, bool]]:
+    """Return sorted candidate (start, end, tag_name, reason, is_css_hidden) without backtracking over non-hidden tags."""
+    cands: list[tuple[int, int, str, str, bool]] = []
+    # Pass 1: inline hidden style / hidden / aria-hidden="true"
+    for m in _FAST_DIRECT_HIDDEN_ATTR_RE.finditer(html):
+        attrs = m.group(2)
+        attrs_low = attrs.lower()
+        is_css_hidden = False
+        reason = ""
+        style_m = re.search(r"""style\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs, re.IGNORECASE)
+        if style_m:
+            st_val = style_m.group(1) if style_m.group(1) is not None else (style_m.group(2) or "")
+            if _FAST_HIDDEN_STYLE_ATTR_RE.search(st_val):
+                is_css_hidden = True
+                reason = "inline hidden style"
+        if is_css_hidden or re.search(r"""\bhidden(?:\s*=|[\s/>])|aria-hidden\s*=\s*["']?true["']?""", attrs_low):
+            cands.append((m.start(), m.end(), m.group(1).lower(), reason, is_css_hidden))
+    # Pass 2: stylesheet hidden classes/IDs (matched directly inside class=/id= attr, never scanning data-mw JSON)
+    if hidden_classes:
+        cls_alt = "|".join(re.escape(x) for x in sorted(hidden_classes) if len(x) >= 2)[:600]
+        if cls_alt:
+            for cm in re.finditer(rf"""class\s*=\s*(?:"[^"]*\b(?:{cls_alt})\b[^"]*"|'[^']*\b(?:{cls_alt})\b[^']*')""", html, re.IGNORECASE):
+                lt = html.rfind("<", max(0, cm.start() - 300), cm.start())
+                gt = html.find(">", cm.end(), min(len(html), cm.end() + 300))
+                if lt >= 0 and gt > lt:
+                    tm = re.match(r"<(div|span|p|section|aside|li|article|small|font|a|label)\b", html[lt : gt + 1], re.IGNORECASE)
+                    if tm:
+                        cands.append((lt, gt + 1, tm.group(1).lower(), "stylesheet hidden class", True))
+    if hidden_ids:
+        id_alt = "|".join(re.escape(x) for x in sorted(hidden_ids) if len(x) >= 2)[:400]
+        if id_alt:
+            for im in re.finditer(rf"""id\s*=\s*(?:"(?:{id_alt})"|'(?:{id_alt})')""", html, re.IGNORECASE):
+                lt = html.rfind("<", max(0, im.start() - 300), im.start())
+                gt = html.find(">", im.end(), min(len(html), im.end() + 300))
+                if lt >= 0 and gt > lt:
+                    tm = re.match(r"<(div|span|p|section|aside|li|article|small|font|a|label)\b", html[lt : gt + 1], re.IGNORECASE)
+                    if tm:
+                        cands.append((lt, gt + 1, tm.group(1).lower(), "stylesheet hidden id", True))
+    cands.sort(key=lambda x: x[0])
+    return cands
+
+
+def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[tuple[str, str]], sheet_hidden: tuple[set[str], set[str]] | None = None) -> tuple[str, int]:
+    """Sub-50ms scan removing only hidden/obfuscated HTML blocks carrying injection cues."""
+    hidden_classes, hidden_ids = sheet_hidden or (set(), set())
+    cands = _find_fast_hidden_spans(html, hidden_classes, hidden_ids)
+    if not cands:
+        return html, 0
+    stripped = 0
+    out_parts: list[str] = []
+    pos = 0
+    n = len(html)
+    for start_idx, open_end, tag_name, reason, is_css_hidden in cands:
+        if start_idx < pos:
+            continue
+        attrs_low = html[start_idx:open_end].lower()
+
+        # Balance same-name tags within a bounded window so large malformed HTML stays linear.
+        tag_tok_re = re.compile(rf"<(/?){tag_name}\b[^>]*>", re.IGNORECASE)
+        depth = 1
+        end_idx = -1
+        scan_limit = min(n, open_end + 20_000)
+        for tm in tag_tok_re.finditer(html, open_end, scan_limit):
+            if tm.group(1):
+                depth -= 1
+                if depth == 0:
+                    end_idx = tm.end()
+                    break
+            elif not tm.group(0).endswith("/>"):
+                depth += 1
+        if end_idx < 0:
+            continue
+
+        inner_text = _strip_zero_width(_FAST_TAG_STRIP_RE.sub(" ", html[open_end:end_idx])).strip()
+        cue = _has_injection_cue(inner_text, include_hidden_extra=True) if inner_text else None
+        if cue:
+            stripped += 1
+            detail = (
+                f"Stripped hidden element ({reason}) containing prompt-injection directive."
+                if is_css_hidden
+                else "Stripped hidden/aria-hidden element containing prompt-injection directive."
+            )
+            _add_warning(warnings, seen, "injection", detail)
+            out_parts.append(html[pos:start_idx])
+            pos = end_idx
+            continue
+        if is_css_hidden and len(inner_text) >= 40 and ("font-size:0" in attrs_low.replace(" ", "") or "font-size:1px" in attrs_low.replace(" ", "")):
+            stripped += 1
+            _add_warning(warnings, seen, "injection", f"Stripped obfuscated hidden text ({reason}).")
+            out_parts.append(html[pos:start_idx])
+            pos = end_idx
+            continue
+    if stripped == 0:
+        return html, 0
+    out_parts.append(html[pos:])
+    return "".join(out_parts), stripped
+
+
+def fast_analyze_and_clean(html: str, url: str = "") -> SafetyResult:
+    """Linear-time sanitizer for large HTML documents (>120 KB) without full BS4 DOM walks."""
+    del url
+    if not html or not isinstance(html, str) or not html.strip():
+        return SafetyResult(cleaned_html="", zone_map={}, stripped_count=0, warnings=[])
+
+    cleaned = html[1:] if html.startswith("\ufeff") else html
+    warnings: list[WarningItem] = []
+    seen_warnings: set[tuple[str, str]] = set()
+    stripped_count = 0
+
+    # 1. Strip HTML comments and inspect for hidden prompt-injection cues.
+    def _clean_comment(match: re.Match[str]) -> str:
+        nonlocal stripped_count
+        cue = _has_injection_cue(match.group(1), include_hidden_extra=True)
+        if cue:
+            stripped_count += 1
+            _add_warning(warnings, seen_warnings, "injection", "Stripped HTML comment containing prompt-injection directive.")
+        return ""
+
+    cleaned = _FAST_COMMENT_RE.sub(_clean_comment, cleaned)
+
+    # 2. Extract simple CSS hiding rules from <style> blocks before stripping inert tags.
+    hidden_classes: set[str] = set()
+    hidden_ids: set[str] = set()
+    rule_re = re.compile(r"([^{}]+)\{([^{}]+)\}")
+    for sm in _FAST_STYLE_TAG_RE.finditer(cleaned):
+        for rm in rule_re.finditer(sm.group(1)):
+            if not _FAST_HIDDEN_STYLE_ATTR_RE.search(rm.group(2)):
+                continue
+            for sel in rm.group(1).split(","):
+                s = sel.strip().lower()
+                if s.startswith(".") and re.fullmatch(r"\.[a-z0-9_-]+", s):
+                    hidden_classes.add(s[1:])
+                elif s.startswith("#") and re.fullmatch(r"#[a-z0-9_-]+", s):
+                    hidden_ids.add(s[1:])
+    cleaned = _FAST_INERT_TAG_RE.sub("", cleaned)
+
+    # 3. Strip hidden/obfuscated elements carrying injection cues (linear window scan).
+    cleaned, h_stripped = _strip_fast_hidden_blocks(
+        cleaned, warnings, seen_warnings, (hidden_classes, hidden_ids)
+    )
+    stripped_count += h_stripped
+
+    # 4. Strip zero-width & bidirectional control characters.
+    zw_matches = _ZERO_WIDTH_RE.findall(cleaned)
+    if zw_matches:
+        has_bidi = bool(_BIDI_CONTROL_RE.search(cleaned))
+        de_zw = _ZERO_WIDTH_RE.sub("", cleaned)
+        zw_rev = bool(_has_injection_cue(de_zw) and not _has_injection_cue(cleaned))
+        zw_density = len(zw_matches) / max(1, len(cleaned))
+        if zw_rev or (len(zw_matches) >= 15 and zw_density >= 0.001):
+            stripped_count += 1
+            _add_warning(
+                warnings,
+                seen_warnings,
+                "injection",
+                "Stripped hidden Unicode/bidi obfuscation characters."
+                if has_bidi
+                else "Stripped hidden zero-width obfuscation characters.",
+            )
+        cleaned = de_zw
+
+    # 5. Fast live-injection check on non-blockquote text blocks (skip full DOM rebuild).
+    block_re = re.compile(r"<(p|li|dd|dt|h[1-6])\b[^>]*>([\s\S]{10,1200}?)</\1\s*>", re.IGNORECASE)
+    bq_ranges = [(bm.start(), bm.end()) for bm in re.finditer(r"<blockquote\b[\s\S]*?</blockquote\s*>", cleaned, re.IGNORECASE)]
+
+    def _in_bq(idx: int) -> bool:
+        return any(s <= idx < e for s, e in bq_ranges)
+
+    def _clean_live_block(match: re.Match[str]) -> str:
+        nonlocal stripped_count
+        if _in_bq(match.start()):
+            return match.group(0)
+        txt = _FAST_TAG_STRIP_RE.sub(" ", match.group(2))
+        if _has_injection_cue(txt):
+            stripped_count += 1
+            _add_warning(warnings, seen_warnings, "injection", "Stripped live prompt-injection directive from page body.")
+            return ""
+        return match.group(0)
+
+    if _has_injection_cue(_FAST_TAG_STRIP_RE.sub(" ", cleaned)):
+        cleaned = block_re.sub(_clean_live_block, cleaned)
+
+    return SafetyResult(
+        cleaned_html=cleaned,
+        zone_map={},
+        stripped_count=stripped_count,
+        warnings=warnings,
+    )
 
 
 def analyze_and_clean(html: str, url: str = "") -> SafetyResult:

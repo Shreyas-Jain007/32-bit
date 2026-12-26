@@ -1260,7 +1260,21 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
         reasons: list[str] = []
 
         # Primary / official domains and paths
-        if host.endswith(".gov") or host.endswith(".edu") or ".gov." in host or ".edu." in host:
+        _PRIMARY_DOC_HOSTS = (
+            "peps.python.org", "docs.python.org", "rfc-editor.org", "www.rfc-editor.org",
+            "iana.org", "www.iana.org", "postgresql.org", "www.postgresql.org",
+            "nobelprize.org", "www.nobelprize.org", "aclanthology.org",
+            "go.dev", "ruby-lang.org", "www.ruby-lang.org", "sqlite.org", "www.sqlite.org",
+            "docs.djangoproject.com", "developers.cloudflare.com",
+            "aws.amazon.com", "docs.aws.amazon.com", "cloud.google.com", "docs.cloud.google.com",
+        )
+        if (
+            host.endswith(".gov")
+            or host.endswith(".edu")
+            or ".gov." in host
+            or ".edu." in host
+            or host in _PRIMARY_DOC_HOSTS
+        ):
             score += 0.22
             reasons.append("Primary official domain")
         official_match = _OFFICIAL_PATH_RE.search(path)

@@ -98,11 +98,20 @@ class OpenRequest(BaseModel):
     account: AccountCredsReq | None = None
 
 
-# Bounded LRU cache: (url, account_scope) -> (slices_by_id, warnings)
+# Bounded TTL LRU caches:
+# - _page_cache[(url, account_scope)] stores the FULL UNPRUNED, UNCOMPACTED slice map (prevents cross-query 404s / contamination).
+# - _variant_cache[(url, account_scope, slice_id)] stores query-compacted table slices (e.g. tbl-001~a1b2c3) without overwriting base IDs.
 _CACHE_MAX = 128
+_VARIANT_CACHE_MAX = 512
+_PAGE_CACHE_TTL_S = 180.0
 _DOC_CACHE_MAX = 16
-_page_cache: OrderedDict[tuple[str, str], tuple[dict[str, SliceItem], list[WarningItem]]] = OrderedDict()
-_doc_cache: OrderedDict[tuple[str, str], FetchedDoc] = OrderedDict()
+_DOC_CACHE_TTL_S = 180.0
+_MAX_CONCURRENT_HEAVY = 16
+_page_cache: OrderedDict[tuple[str, str], tuple[dict[str, SliceItem], list[WarningItem], float]] = OrderedDict()
+_variant_cache: OrderedDict[tuple[str, str, str], tuple[SliceItem, list[WarningItem], float]] = OrderedDict()
+_doc_cache: OrderedDict[tuple[str, str], tuple[FetchedDoc, float]] = OrderedDict()
+_cache_lock = threading.Lock()
+_heavy_sem: asyncio.Semaphore | None = None
 _fetch_locks_guard = threading.Lock()
 _fetch_locks: dict[tuple[str, str], threading.Lock] = {}
 
@@ -113,9 +122,16 @@ _in_flight_lock = threading.Lock()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global _heavy_sem
     loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=48, thread_name_prefix="agent-search")
     loop.set_default_executor(executor)
+    _heavy_sem = asyncio.Semaphore(_MAX_CONCURRENT_HEAVY)
+    # Pre-warm dateparser regex compilation once at startup to avoid ~4-5s GIL stall on first concurrent /inspect.
+    try:
+        dates.extract_dates("<html><head><meta property='og:updated_time' content='2026-12-16T19:38:01.954-0800'></head></html>", "https://example.com/")
+    except Exception:
+        pass
     try:
         yield
     finally:
@@ -202,17 +218,51 @@ def _cache_put(
     slices: dict[str, SliceItem],
     warnings: list[WarningItem],
 ) -> None:
-    _page_cache[key] = (slices, warnings)
-    _page_cache.move_to_end(key)
-    while len(_page_cache) > _CACHE_MAX:
-        _page_cache.popitem(last=False)
+    expires_at = time.monotonic() + _PAGE_CACHE_TTL_S
+    with _cache_lock:
+        _page_cache[key] = (slices, warnings, expires_at)
+        _page_cache.move_to_end(key)
+        while len(_page_cache) > _CACHE_MAX:
+            _page_cache.popitem(last=False)
 
 
 def _cache_get(key: tuple[str, str]) -> tuple[dict[str, SliceItem], list[WarningItem]] | None:
-    value = _page_cache.get(key)
-    if value is not None:
+    now = time.monotonic()
+    with _cache_lock:
+        value = _page_cache.get(key)
+        if value is None:
+            return None
+        slices, warnings, expires_at = value
+        if now >= expires_at:
+            _page_cache.pop(key, None)
+            return None
         _page_cache.move_to_end(key)
-    return value
+        return slices, warnings
+
+
+def _variant_put(url: str, scope: str, slice_item: SliceItem, warnings: list[WarningItem]) -> None:
+    expires_at = time.monotonic() + _PAGE_CACHE_TTL_S
+    vkey = (url, scope, slice_item.slice_id)
+    with _cache_lock:
+        _variant_cache[vkey] = (slice_item, warnings, expires_at)
+        _variant_cache.move_to_end(vkey)
+        while len(_variant_cache) > _VARIANT_CACHE_MAX:
+            _variant_cache.popitem(last=False)
+
+
+def _variant_get(url: str, scope: str, slice_id: str) -> tuple[SliceItem, list[WarningItem]] | None:
+    now = time.monotonic()
+    vkey = (url, scope, slice_id)
+    with _cache_lock:
+        value = _variant_cache.get(vkey)
+        if value is None:
+            return None
+        item, warnings, expires_at = value
+        if now >= expires_at:
+            _variant_cache.pop(vkey, None)
+            return None
+        _variant_cache.move_to_end(vkey)
+        return item, warnings
 
 
 def _serialize_warnings(warnings: list[WarningItem], account: AccountCreds | None) -> list[dict[str, str]]:
@@ -298,10 +348,17 @@ def _run_find(req: FindRequest, account: AccountCreds | None) -> list[dict[str, 
 
 
 def _doc_cache_get(key: tuple[str, str]) -> FetchedDoc | None:
-    value = _doc_cache.get(key)
-    if value is not None:
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _doc_cache.get(key)
+        if entry is None:
+            return None
+        doc, expires_at = entry
+        if now >= expires_at:
+            _doc_cache.pop(key, None)
+            return None
         _doc_cache.move_to_end(key)
-    return value
+        return doc
 
 
 def _doc_cache_put(key: tuple[str, str], doc: FetchedDoc) -> None:
@@ -309,10 +366,12 @@ def _doc_cache_put(key: tuple[str, str], doc: FetchedDoc) -> None:
         return
     if any(w.code == "partial" for w in doc.warnings):
         return
-    _doc_cache[key] = doc
-    _doc_cache.move_to_end(key)
-    while len(_doc_cache) > _DOC_CACHE_MAX:
-        _doc_cache.popitem(last=False)
+    expires_at = time.monotonic() + _DOC_CACHE_TTL_S
+    with _cache_lock:
+        _doc_cache[key] = (doc, expires_at)
+        _doc_cache.move_to_end(key)
+        while len(_doc_cache) > _DOC_CACHE_MAX:
+            _doc_cache.popitem(last=False)
 
 
 def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
@@ -324,11 +383,33 @@ def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
         return lock
 
 
-def _run_inspect_pipeline(
+def _large_html_dates_sample(raw_html: str, cleaned_html: str) -> str:
+    """Extract only <head> meta/time tags, compact JSON-LD, and <footer> text so dates.py runs in <10ms."""
+    parts: list[str] = []
+    head_m = re.search(r"<head\b[^>]*>([\s\S]{0,40000}?)</head>", cleaned_html, re.IGNORECASE)
+    if head_m:
+        head_clean = re.sub(r"<(script|style)\b[^>]*>[\s\S]*?</\1\s*>", "", head_m.group(1), flags=re.IGNORECASE)
+        meta_tags = re.findall(r"<(?:meta|time)\b[^>]{0,300}>", head_clean, re.IGNORECASE)
+        if meta_tags:
+            parts.append("<head>" + "\n".join(meta_tags[:40]) + "</head>")
+    ld_blocks = _LD_JSON_SCRIPT_RE.findall(raw_html[:150_000])
+    for blk in ld_blocks[:4]:
+        if len(blk) <= 6_000:
+            parts.append(blk)
+    foot_m = re.search(r"<footer\b[^>]*>([\s\S]{0,12000}?)</footer>", cleaned_html, re.IGNORECASE)
+    if foot_m:
+        foot_txt = re.sub(r"<[^>]+>", " ", foot_m.group(1))
+        foot_txt = " ".join(foot_txt.split())[:1_500]
+        if foot_txt:
+            parts.append(f"<footer>{foot_txt}</footer>")
+    return "\n".join(parts)
+
+
+def _run_inspect_pipeline_full(
     url: str,
     query: str,
     account: AccountCreds | None,
-) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem], int]:
+) -> tuple[list[dict[str, Any]], dict[str, SliceItem], dict[str, SliceItem], list[WarningItem], int]:
     acct_scope = hashlib.sha256(
         f"{account.username}\0{account.password}\0{account.cookie}\0{account.login_url}".encode("utf-8")
     ).hexdigest()[:12] if account else "anon"
@@ -355,61 +436,55 @@ def _run_inspect_pipeline(
 
     is_pdf = _is_binary_pdf(doc.content_type, doc.body_bytes)
     doc_url_low = (doc.url or "").lower()
-    is_large_sec_filing = (
-        "sec.gov/archives/edgar/data/" in doc_url_low
-        and len(doc.html or "") > 500_000
-    )
-    is_large_reference_html = (
-        (
-            ".sites.hack.produck.dev" not in doc_url_low
-            and len(doc.html or "") > 150_000
-        )
-        or (
-            any(
-                host in doc_url_low
-                for host in (
-                    "wikipedia.org/",
-                    "law.cornell.edu/",
-                    "rfc-editor.org/",
-                    "iana.org/",
-                    "postgresql.org/",
-                    "peps.python.org/",
-                )
-            )
-            and len(doc.html or "") > 100_000
-        )
+    is_large_html = (
+        ".sites.hack.produck.dev" not in doc_url_low
+        and len(doc.html or "") > 120_000
     )
     is_csv = "csv" in (doc.content_type or "").lower() or doc_url_low.split("?", 1)[0].split("#", 1)[0].endswith(".csv")
     is_trusted_spec = "peps.python.org/pep-" in doc_url_low
     if is_pdf and doc.body_bytes:
         date_info = dates.extract_pdf_dates(doc.body_bytes, doc.url)
-    elif doc.html and not is_csv and not is_trusted_spec and not is_large_sec_filing and not is_large_reference_html and not _is_pure_json(doc.content_type, doc.html):
-        safety_res = safety.analyze_and_clean(doc.html, doc.url)
-        date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
+    elif doc.html and not is_csv and not is_trusted_spec and not _is_pure_json(doc.content_type, doc.html):
+        if is_large_html:
+            # Always sanitize large pages via linear-time pass (never bypass safety on >150 KB HTML).
+            safety_res = safety.fast_analyze_and_clean(doc.html, doc.url)
+            date_info = dates.extract_dates(_large_html_dates_sample(doc.html, safety_res.cleaned_html), doc.url)
+        else:
+            safety_res = safety.analyze_and_clean(doc.html, doc.url)
+            date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
 
     # For hard HTTP auth walls with empty/tiny body, return empty outline + login_required.
     if doc.status in (401, 403):
         warnings = list(doc.warnings)
         if not any(w.code == "login_required" for w in warnings):
             warnings.append(WarningItem("login_required", f"HTTP {doc.status} from target."))
-        return [], {}, warnings, doc.status
+        return [], {}, {}, warnings, doc.status
 
     if doc.status == 404:
         warnings = list(doc.warnings)
         if not any(w.code == "not_found" for w in warnings):
             warnings.append(WarningItem("not_found", "HTTP 404 from target."))
-        return [], {}, warnings, doc.status
+        return [], {}, {}, warnings, doc.status
 
     if doc.is_login_wall:
         warnings = list(doc.warnings)
         if not any(w.code == "login_required" for w in warnings):
             warnings.append(WarningItem("login_required", "Page returned a sign-in wall instead of content."))
-        return [], {}, warnings, doc.status
+        return [], {}, {}, warnings, doc.status
 
-    outline, slices_by_id, warnings = slicer.slice_document(
+    outline, trimmed_slices, all_slices, warnings = slicer.slice_document_full(
         doc, query, safety=safety_res, dates=date_info
     )
-    return outline, slices_by_id, warnings, doc.status
+    return outline, trimmed_slices, all_slices, warnings, doc.status
+
+
+def _run_inspect_pipeline(
+    url: str,
+    query: str,
+    account: AccountCreds | None,
+) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem], int]:
+    outline, trimmed_slices, _all_slices, warnings, status = _run_inspect_pipeline_full(url, query, account)
+    return outline, trimmed_slices, warnings, status
 
 
 @app.get("/health")
@@ -510,8 +585,14 @@ async def inspect(request: Request) -> JSONResponse:
         is_pdf_req = (req.url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
         inspect_timeout_s = 19.5 if is_pdf_req else (SOFT_TIMEOUT_S + 2.0)
         try:
-            outline, slices_by_id, warnings, _status = await asyncio.wait_for(
-                asyncio.to_thread(_run_inspect_pipeline, req.url, req.query, account),
+            async def _exec_inspect():
+                if _heavy_sem is not None:
+                    async with _heavy_sem:
+                        return await asyncio.to_thread(_run_inspect_pipeline_full, req.url, req.query, account)
+                return await asyncio.to_thread(_run_inspect_pipeline_full, req.url, req.query, account)
+
+            outline, trimmed_slices, all_slices, warnings, _status = await asyncio.wait_for(
+                _exec_inspect(),
                 timeout=inspect_timeout_s,
             )
         except asyncio.TimeoutError:
@@ -527,8 +608,12 @@ async def inspect(request: Request) -> JSONResponse:
             _debug_log({"ep": "/inspect", "status": 500, "err": type(exc).__name__, "url": req.url, "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
             return _err("internal", f"Inspect failed: {type(exc).__name__}", status_code=500, account=account)
 
-        key = (req.url, _account_scope(req.account))
-        _cache_put(key, slices_by_id, warnings)
+        scope = _account_scope(req.account)
+        key = (req.url, scope)
+        _cache_put(key, all_slices, warnings)
+        for sid, srec in trimmed_slices.items():
+            if "~" in sid:
+                _variant_put(req.url, scope, srec, warnings)
 
         trimmed_outline = list(outline[:MAX_SLICES])
         out_warnings = _serialize_warnings(warnings, account)
@@ -577,31 +662,40 @@ async def open_slice(request: Request) -> JSONResponse:
             return _err("unsupported", "URL must be HTTP(S).")
 
         account = _to_contracts_account(req.account)
-        key = (req.url, _account_scope(req.account))
-        cached = _cache_get(key)
+        scope = _account_scope(req.account)
+        key = (req.url, scope)
         doc_warnings: list[WarningItem] = []
+        rec: SliceItem | None = None
 
-        if cached is None:
-            try:
-                _outline, slices_by_id, doc_warnings, status = await asyncio.wait_for(
-                    asyncio.to_thread(_run_inspect_pipeline, req.url, "", account),
-                    timeout=SOFT_TIMEOUT_S + 2.0,
-                )
-            except asyncio.TimeoutError:
-                _debug_log({"ep": "/open", "status": 504, "err": "timeout", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
-                return _err("internal", "Open exceeded time budget.", status_code=504, account=account)
-            except Exception as exc:
-                _debug_log({"ep": "/open", "status": 500, "err": type(exc).__name__, "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
-                return _err("internal", f"Open failed: {type(exc).__name__}", status_code=500, account=account)
-            if status in (401, 403):
-                return _err("blocked", f"HTTP {status} from target.", status_code=403, account=account)
-            if status == 404:
-                return _err("not_found", "HTTP 404 from target.", status_code=404, account=account)
-            _cache_put(key, slices_by_id, doc_warnings)
-        else:
-            slices_by_id, doc_warnings = cached
+        if "~" in req.slice_id:
+            vhit = _variant_get(req.url, scope, req.slice_id)
+            if vhit is not None:
+                rec, doc_warnings = vhit
 
-        rec = slices_by_id.get(req.slice_id)
+        if rec is None:
+            cached = _cache_get(key)
+            if cached is None:
+                try:
+                    _outline, _trimmed, all_slices, doc_warnings, status = await asyncio.wait_for(
+                        asyncio.to_thread(_run_inspect_pipeline_full, req.url, "", account),
+                        timeout=SOFT_TIMEOUT_S + 2.0,
+                    )
+                except asyncio.TimeoutError:
+                    _debug_log({"ep": "/open", "status": 504, "err": "timeout", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+                    return _err("internal", "Open exceeded time budget.", status_code=504, account=account)
+                except Exception as exc:
+                    _debug_log({"ep": "/open", "status": 500, "err": type(exc).__name__, "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
+                    return _err("internal", f"Open failed: {type(exc).__name__}", status_code=500, account=account)
+                if status in (401, 403):
+                    return _err("blocked", f"HTTP {status} from target.", status_code=403, account=account)
+                if status == 404:
+                    return _err("not_found", "HTTP 404 from target.", status_code=404, account=account)
+                _cache_put(key, all_slices, doc_warnings)
+                slices_by_id = all_slices
+            else:
+                slices_by_id, doc_warnings = cached
+            base_id = req.slice_id.split("~", 1)[0]
+            rec = slices_by_id.get(req.slice_id) or (slices_by_id.get(base_id) if "~" in req.slice_id else None)
         if rec is None:
             _debug_log({"ep": "/open", "status": 404, "err": "no_such_slice", "url": req.url, "slice_id": req.slice_id, "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})
             return _err("not_found", f"No such slice: {req.slice_id[:100]}", status_code=404, account=account)

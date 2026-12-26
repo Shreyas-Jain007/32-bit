@@ -1606,6 +1606,9 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     wc_m = re.search(r"\b((?:19|20)\d{2})\b.*\bfifa\s+world\s+cup\b", query, re.I)
     if wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")):
         entities.insert(0, f"{wc_m.group(1)} FIFA World Cup")
+    census_m = re.search(r"\b((?:19|20)\d{2})\s+((?:[A-Z][a-z]+\s+){1,2})census\b", query)
+    if census_m:
+        entities.insert(0, f"{census_m.group(1)} {census_m.group(2).strip()} census")
     is_olympics_medals = bool(olympics_m and re.search(r"\bmedals?\b", query, re.I))
     is_wc_standings = bool(wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")))
     wants_person_hop = bool(_PERSON_HOP_RE.search(q_low))
@@ -1914,6 +1917,32 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         ]
         if filtered:
             out = filtered
+    # Drop irrelevant derivative Wikipedia pages ((book), subway stations, or verbose location-duplicate titles).
+    if out:
+        asks_book = any(w in q_low for w in ("book", "novel", "author"))
+        asks_station = any(w in q_low for w in ("station", "subway", "metro", "train"))
+        asks_park = any(w in q_low for w in ("park", "national park"))
+        pruned: list[dict[str, Any]] = []
+        exact_has_ent = bool(primary_ent and any(it["title"].lower() == f"{primary_ent} - wikipedia" for it in out))
+        base_titles = {
+            re.sub(r"\s*[-–|]\s*wikipedia$", "", it["title"].strip(), flags=re.I).strip().lower()
+            for it in out
+        }
+        for it in out:
+            tl = re.sub(r"\s*[-–|]\s*wikipedia$", "", it["title"].strip(), flags=re.I).strip().lower()
+            if not asks_book and "(book)" in tl:
+                continue
+            if not asks_station and (" station" in tl and "space station" not in tl):
+                continue
+            if not asks_park and tl.endswith(" park") and any(bt != tl and len(bt) >= 6 and tl == f"{bt} park" for bt in base_titles):
+                continue
+            if exact_has_ent and primary_ent and tl != primary_ent and tl.startswith(primary_ent + " ") and " in " in tl:
+                continue
+            if " in " in tl and any(bt != tl and len(bt) >= 6 and tl.startswith(bt + " ") for bt in base_titles):
+                continue
+            pruned.append(it)
+        if pruned:
+            out = pruned
     # Return only the exact canonical page for structured Olympics/FIFA/Census single-table queries
     # so agents don't burn thousands of tokens inspecting neighboring years or overview articles.
     if out and (is_olympics_medals or is_wc_standings or is_exact_census):
@@ -1925,12 +1954,14 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             canon = [it for it in out if it["title"].lower() == f"{wc_m.group(1)} fifa world cup - wikipedia"]
             if canon:
                 return canon[:1]
-        elif is_exact_census and primary_ent:
+        elif is_exact_census:
             yr_m = re.search(r"\b((?:19|20)\d{2})\b", q_low)
             if yr_m:
                 canon = [it for it in out if yr_m.group(1) in it["title"] and "census" in it["title"].lower()]
                 if canon:
                     return canon[:1]
+            # Never fall through to exact_ent[:1] (e.g. "/wiki/Canadian") on census lookups.
+            return out[:2]
     # For single-entity factual lookups (non-hop) where Wikipedia has an exact canonical article match,
     # return top 2 (primary + closest) instead of 10 distracting sub-articles / stations / lists.
     if out and primary_ent and not wants_person_hop and not is_multihop:
@@ -2064,16 +2095,26 @@ def _search_iana_registry(query: str, deadline: float) -> list[dict[str, Any]]:
         return []
     scored.sort(key=lambda x: -x[0])
     _, best_label, best_slug, best_frag = scored[0]
-    csv_url = f"https://www.iana.org/assignments/{best_slug}/{best_frag}.csv" if best_frag else ""
     xhtml_url = f"https://www.iana.org/assignments/{best_slug}/{best_slug}.xhtml"
+    xml_url = f"https://www.iana.org/assignments/{best_slug}/{best_slug}.xml"
+    updated_date: str | None = None
     target_url = xhtml_url
     remaining = deadline - time.monotonic()
-    if csv_url and remaining >= 1.5:
+    if remaining >= 1.5:
         try:
             with _make_client(min(4.0, remaining)) as client:
-                r = client.head(csv_url)
-                if r.status_code == 200:
-                    target_url = csv_url
+                r = client.head(xhtml_url)
+                if r.status_code in (404, 410) and best_frag:
+                    csv_url = f"https://www.iana.org/assignments/{best_slug}/{best_frag}.csv"
+                    rc = client.head(csv_url)
+                    if rc.status_code == 200:
+                        target_url = csv_url
+                elif r.status_code == 200 and deadline - time.monotonic() >= 1.5:
+                    rx = client.get(xml_url, headers={"Range": "bytes=0-1024"})
+                    if rx.status_code in (200, 206):
+                        um = re.search(r"<updated>(\d{4}-\d{2}-\d{2})</updated>", rx.text[:1024])
+                        if um:
+                            updated_date = um.group(1)
         except Exception:
             pass
     return [
@@ -2081,7 +2122,7 @@ def _search_iana_registry(query: str, deadline: float) -> list[dict[str, Any]]:
             "url": target_url,
             "title": f"IANA Registry: {best_label}",
             "snippet": f"Official IANA {best_label} assignment registry ({best_slug}).",
-            "date": None,
+            "date": updated_date,
         }
     ]
 
@@ -2187,6 +2228,21 @@ def _load_peps_index(deadline: float) -> dict[str, dict[str, Any]]:
     return {}
 
 
+def _parse_pep_date(raw: Any) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    m = re.match(r"^\s*(\d{1,2})-([A-Za-z]{3,9})-(\d{4})\s*$", raw)
+    if not m:
+        return None
+    mo = _MONTH_MAP.get(m.group(2).lower())
+    if not mo:
+        return None
+    try:
+        return dt.date(int(m.group(3)), mo, int(m.group(1))).isoformat()
+    except ValueError:
+        return None
+
+
 def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
     q_low = query.lower()
     em = _PEP_EXPLICIT_RE.search(query)
@@ -2200,7 +2256,7 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
                 "url": url,
                 "title": f"PEP {num} — {meta.get('title') or 'Python Enhancement Proposal'}",
                 "snippet": f"Official Python PEP {num} ({meta.get('status') or 'Active'}): {meta.get('title') or ''}",
-                "date": None,
+                "date": _parse_pep_date(meta.get("created")),
             }
         ]
     if "python" not in q_low or not _PEP_CONTEXT_RE.search(q_low):
@@ -2252,7 +2308,7 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
                 "url": str(meta["url"]),
                 "title": f"PEP {num} — {title}",
                 "snippet": f"Official Python Enhancement Proposal PEP {num} (Status: {status}). {title}.",
-                "date": None,
+                "date": _parse_pep_date(meta.get("created")),
             }
         )
     return out
