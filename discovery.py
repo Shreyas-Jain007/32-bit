@@ -983,13 +983,30 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
     if brave_key or exa_key or tavily_key:
         remaining = deadline - time.monotonic()
         if remaining > 1.0:
+            # Enrich open-web search query with role intent so finance/engineering/security each retrieve
+            # official pricing, limits/quotas, or security/isolation docs instead of generic review aggregators.
+            _ROLE_SEARCH_HINTS = {
+                "finance": "official pricing cost billing",
+                "engineering": "official documentation limits quotas architecture",
+                "security": "official security model isolation compliance",
+                "legal": "official terms policy legal compliance",
+                "compliance": "official compliance certifications security policy",
+                "ops": "official SLA limits reliability documentation",
+            }
+            role_key = (role or "").strip().lower()
+            search_q = q
+            if role_key in _ROLE_SEARCH_HINTS:
+                base_q = re.sub(r"\b(?:launch|production)\s+review\b|\breview\b", "", q, flags=re.I).strip()
+                base_q = " ".join(base_q.split()) or q
+                search_q = f"{base_q} {_ROLE_SEARCH_HINTS[role_key]}"
+
             timeout = httpx.Timeout(min(8.0, remaining))
             with httpx.Client(timeout=timeout, follow_redirects=False) as client:
                 if brave_key:
                     try:
                         resp = client.get(
                             "https://api.search.brave.com/res/v1/web/search",
-                            params={"q": q, "count": MAX_RESULTS},
+                            params={"q": search_q, "count": MAX_RESULTS},
                             headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
                         )
                         if resp.status_code == 200:
@@ -1009,7 +1026,7 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
                         resp = client.post(
                             "https://api.exa.ai/search",
                             headers={"x-api-key": exa_key, "Content-Type": "application/json"},
-                            json={"query": q, "numResults": 5},
+                            json={"query": search_q, "numResults": 5},
                         )
                         if resp.status_code == 200:
                             cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
@@ -1023,7 +1040,7 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
                         resp = client.post(
                             "https://api.tavily.com/search",
                             headers={"Content-Type": "application/json"},
-                            json={"api_key": tavily_key, "query": q, "max_results": 5},
+                            json={"api_key": tavily_key, "query": search_q, "max_results": 5},
                         )
                         if resp.status_code == 200:
                             cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
