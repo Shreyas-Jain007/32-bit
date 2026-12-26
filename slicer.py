@@ -1831,13 +1831,18 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             and sl.slice_id in ("sec-001", "sec-002", "sec-003", "sec-004")
             and sl.tokens >= 60
             and base_title not in ("overview", "contents", "on this page")
-            and any(k in q_unique for k in ("founded", "year", "born", "birth", "dedication", "dedicated", "namesake", "longest", "history", "biography", "explorer"))
+            and any(k in q_unique for k in ("founded", "year", "born", "birth", "dedication", "dedicated", "namesake", "longest", "history", "biography", "explorer", "designed", "designer", "original", "architect"))
         ):
             score += 4.5
-            if re.search(r"\b(?:born|founded|dedicated|established)\b", full_text, re.I) and re.search(r"\b(?:1[5-9]\d{2}|20\d{2})\b", full_text):
+            if re.search(r"\b(?:born|founded|dedicated|established|designed\s+by|named\s+(?:after|for))\b", full_text, re.I) and re.search(r"\b(?:1[5-9]\d{2}|20\d{2})\b", full_text):
                 score += 4.0
             if any(k in q_unique for k in ("birth", "born")) and ("| born |" in full_text or re.search(r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:1[5-9]\d{2}|20\d{2})\b", full_text, re.I)):
                 score += 4.0
+        if any(k in q_unique for k in ("namesake", "origin", "etymology", "named")):
+            if re.search(r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|bears?\s+the\s+name|origin\s+of\s+(?:the\s+)?name)\b", full_text, re.I):
+                score += 6.0
+        if any(k in q_unique for k in ("designer", "original", "architect")) and re.search(r"\b(?:originally\s+)?designed\s+by\b", full_text, re.I):
+            score += 6.0
         # For docs pricing/limits queries, boost primary Pricing / Account plan limits sections.
         if ("plan" in q_unique or "paid" in q_unique or "pricing" in q_unique):
             tl = sl.title.strip().lower()
@@ -1939,11 +1944,16 @@ def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
                 entities.append(w.lower())
     if not entities:
         return content
+    # Match only non-skip entity rows (also skip broad "United States" / "Total" summary rows when specific entity matched).
     matched: list[str] = []
     for ln in data_lines:
         ln_low = ln.lower()
         if any(re.search(rf"\b{re.escape(ent)}\b", ln_low) for ent in entities):
             matched.append(ln)
+    if len(matched) > 1 and any(ent != "united states" for ent in entities):
+        narrow = [ln for ln in matched if not re.search(r"\|\s*united\s+states\s*\|", ln, re.I)]
+        if narrow:
+            matched = narrow
     if not matched or len(matched) > 8:
         return content
     out_lines = list(header_lines) + matched
@@ -2158,6 +2168,10 @@ def slice_document(
         item_warnings = list(draft.extra_warnings or []) + trunc_warnings
         slice_warnings.extend(trunc_warnings)
         attached_date = _attach_date(draft.title, content, dates)
+        # Prefer the explicit release date inside a release-entry heading (e.g. "go1.24.0 (released 2025-02-11)").
+        _rel_date_m = re.search(r"\breleased\s+(20\d{2}-\d{2}-\d{2})\b", draft.title or "", re.I)
+        if _rel_date_m:
+            attached_date = _rel_date_m.group(1)
         if draft.explicit_id == "dates-summary" and dates is not None:
             attached_date = max(ev.date for ev in dates.events)
         return SliceItem(
