@@ -1936,6 +1936,9 @@ _TABLE_QUERY_ENTITY_SKIP = frozenset({
     "september", "october", "november", "december", "overall", "medal", "table",
     "final", "standings", "state", "rankings", "province", "territory", "population",
     "census", "country", "row", "goals", "bronze", "silver", "gold", "total", "change",
+    "python", "pep", "peps", "deprecated", "deprecation", "module", "modules",
+    "standard", "library", "postgresql", "postgres", "http", "iana", "rfc",
+    "accepted", "proposal", "enhancement", "registry", "reference", "version",
 })
 
 
