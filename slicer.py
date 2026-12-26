@@ -5,6 +5,7 @@ See docs/03-shreyas-slicer.md for full specification.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -853,6 +854,14 @@ def _extract_html_slices(
         if name in _HEADING_TAGS:
             heading_text = _extract_inline_text(node, preserve_newlines=False)
             if heading_text:
+                # Keep DocBook/Sphinx/MkDocs callout labels (Note/Tip/Warning/etc.) inside their parent section
+                # instead of fragmenting substantive technical sections into slices titled "Note".
+                h_low = heading_text.strip().lower().rstrip(":.")
+                if h_low in {"note", "notes", "tip", "tips", "warning", "caution", "important", "hint"}:
+                    parent_cls = " ".join(node.parent.get("class") or []).lower() if isinstance(node.parent, Tag) else ""
+                    if any(k in parent_cls for k in ("note", "tip", "warning", "caution", "important", "admonition", "callout", "hint")):
+                        _append_block(f"**{heading_text.strip()}:**", zone)
+                        return
                 _flush()
                 heading_stack[-1] = heading_text
                 buf_zone = zone
@@ -865,7 +874,18 @@ def _extract_html_slices(
             if md:
                 _flush()
                 parent_heading = heading_stack[-1]
-                if caption and parent_heading and caption.lower() != parent_heading.lower() and parent_heading != "Document":
+                generic_parent = parent_heading.strip().lower() in {"", "document", "available formats", "overview", "note"}
+                if not caption and generic_parent:
+                    tbl_id = str(node.get("id") or "").strip()
+                    tbl_label = str(node.get("aria-label") or node.get("summary") or "").strip()
+                    if tbl_label:
+                        caption = tbl_label
+                    elif tbl_id:
+                        human = re.sub(r"^(?:table|tbl)[-_]+", "", tbl_id, flags=re.I)
+                        human = re.sub(r"[-_]+", " ", human).strip().title()
+                        if human and len(human) >= 3:
+                            caption = human
+                if caption and parent_heading and caption.lower() != parent_heading.lower() and not generic_parent:
                     table_title = f"{parent_heading} — {caption}"
                 else:
                     table_title = caption or parent_heading or "Table"
@@ -1894,6 +1914,17 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 20.0
         if sl.kind == "section" and sl.tokens <= 15 and len(slices) >= 3 and any(other.tokens >= 120 for other in slices):
             score -= 18.0
+        # On pricing/review queries, prefer real unit-rate/service tables over narrative walkthrough examples or batch sub-products.
+        if any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "review")):
+            if re.search(r"\bpricing\s+example\s*:", full_text, re.I) and not re.search(r"\bexample\b", q_clean):
+                score -= 6.0
+            if re.search(r"(?:\bper\s+(?:1m|million|gb-?second|vcpu-?second|gib-?second)\b|\bfree\s+tier\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
+                score += 4.5
+            if sl.kind == "table":
+                if "services" in tl_low and "jobs" not in q_unique and "batch" not in q_unique:
+                    score += 5.0
+                elif re.search(r"\b(?:delayed\s+)?jobs\b", tl_low) and "jobs" not in q_unique and "job" not in q_unique:
+                    score -= 3.5
         if sl.kind == "table" and any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "limits", "quotas", "review")):
             if re.search(r"(?:\$\s*\d|\bgib\b|\bvcpu\b|\bfree\s+tier\b|\bmillion\s+requests?\b|\breq-?based\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
                 score += 10.0
@@ -1987,8 +2018,11 @@ def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
     data_lines = lines[hdr_idx + 2 :]
     if len(data_lines) <= 10:
         return content
-    # Extract capitalized entity names from the query (e.g. Michigan, France, Ukraine, Japan, Spain, Croatia, Morocco, Saskatchewan).
-    entities = []
+    # Extract specific lookup terms from the query:
+    # - Capitalized entities (Michigan, France, Ukraine, Japan, Spain, Croatia, Morocco, Saskatchewan)
+    # - Technical/alphanumeric identifiers (UTF-16BE, UTF-32LE, HTTP/2, SHA-256)
+    # - Explicit numeric codes (421, 422, 425)
+    entities: list[str] = []
     for m in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b", query):
         ev = m.group(1).strip()
         ev_low = ev.lower()
@@ -1996,17 +2030,35 @@ def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
             continue
         if ev_low not in entities:
             entities.append(ev_low)
+    for m in re.finditer(r"\b([A-Z]{2,}[A-Z0-9._/-]*\d[A-Z0-9._/-]*|\d{3})\b", query):
+        ev_low = m.group(1).strip().lower()
+        if ev_low not in _TABLE_QUERY_ENTITY_SKIP and not re.fullmatch(r"(?:19|20)\d{2}", ev_low) and ev_low not in entities:
+            entities.append(ev_low)
     if not entities:
         for w in re.findall(r"\b[A-Z][a-z]{2,}\b", query):
             if w.lower() not in _TABLE_QUERY_ENTITY_SKIP and w.lower() not in entities:
                 entities.append(w.lower())
+    # Also support lowercase multi-word phrase lookups on registry tables (e.g. "misdirected request", "too early").
+    q_low_tokens = [
+        t for t in re.findall(r"[a-z0-9][a-z0-9._-]{1,}", query.lower())
+        if t not in _QUERY_STOPWORDS and t not in _TABLE_QUERY_ENTITY_SKIP and t not in {"registry", "registries", "status", "code", "codes", "character", "sets", "set", "mibenum", "byte", "orders", "order", "errors", "error", "find", "list", "show", "what", "which", "three", "easily", "confused"}
+    ]
+    if not entities and len(q_low_tokens) >= 2:
+        entities = list(dict.fromkeys(q_low_tokens))
+    elif len(entities) <= 1 and len(q_low_tokens) >= 2 and re.search(r"\b(?:status|charset|character|mibenum|registry|code|error)\b", query, re.I):
+        for tok in q_low_tokens:
+            if len(tok) >= 4 and tok not in entities:
+                entities.append(tok)
     if not entities:
         return content
     # Match only non-skip entity rows (also skip broad "United States" / "Total" summary rows when specific entity matched).
     matched: list[str] = []
     for ln in data_lines:
         ln_low = ln.lower()
-        if any(re.search(rf"\b{re.escape(ent)}\b", ln_low) for ent in entities):
+        if any(
+            (re.search(rf"(?<![a-z0-9]){re.escape(ent)}(?![a-z0-9])", ln_low) if re.search(r"[^a-z0-9]", ent) else re.search(rf"\b{re.escape(ent)}\b", ln_low))
+            for ent in entities
+        ):
             matched.append(ln)
     if len(matched) > 1 and any(ent != "united states" for ent in entities):
         narrow = [ln for ln in matched if not re.search(r"\|\s*united\s+states\s*\|", ln, re.I)]
@@ -2027,6 +2079,19 @@ def slice_document(
     dates: DateInfo | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, SliceItem], list[WarningItem]]:
     """Slice a FetchedDoc into deterministic section/table/chart slices."""
+    outline, trimmed_slices, _all_slices, warnings = slice_document_full(
+        doc, query, safety=safety, dates=dates
+    )
+    return outline, trimmed_slices, warnings
+
+
+def slice_document_full(
+    doc: FetchedDoc,
+    query: str,
+    safety: SafetyResult | None = None,
+    dates: DateInfo | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, SliceItem], dict[str, SliceItem], list[WarningItem]]:
+    """Slice a FetchedDoc and return (outline, trimmed_slices, full_uncompacted_slices, warnings)."""
     combined_warnings: list[WarningItem] = list(doc.warnings)
     if safety is not None:
         combined_warnings.extend(safety.warnings)
@@ -2466,6 +2531,21 @@ def slice_document(
     for draft in drafts:
         built_slices.append(_materialize(draft))
 
+    # Snapshot the full unpruned, uncompacted slice set BEFORE outline ranking/trimming/table compaction
+    # so server caches never 404 or leak query-compacted rows across concurrent queries.
+    all_slices_by_id: dict[str, SliceItem] = {sl.slice_id: sl for sl in built_slices}
+    if dates_summary_item is not None:
+        all_slices_by_id[dates_summary_item.slice_id] = dates_summary_item
+
+    # Extract concise PDF cover-page provenance (Page 1 <= 70 tokens) to attach post-scoring on report/proceedings PDFs.
+    pdf_cover_line = ""
+    if is_pdf and built_slices:
+        p1 = built_slices[0]
+        if p1.title.lower().startswith("page 1") and 8 <= p1.tokens <= 70:
+            compact_p1 = " | ".join(ln.strip() for ln in p1.content.splitlines() if ln.strip())
+            if 12 <= len(compact_p1) <= 220:
+                pdf_cover_line = compact_p1
+
     # Score and sort outline by relevance to query (IDs stay fixed in document order)
     scores = _score_slices(built_slices, query)
     ranked_indices = sorted(range(len(built_slices)), key=lambda i: (-scores[i], i))
@@ -2490,15 +2570,18 @@ def slice_document(
                 ranked_slices = [prev_sl] + [s for s in ranked_slices if s.slice_id != prev_sl.slice_id]
 
     # Compact large non-financial tables (>10 rows) down to header + verbatim matching entity rows on top hits.
+    # Assign a deterministic query-specific suffix (~<6hex>) so concurrent queries never overwrite the base table ID.
     if query and ranked_slices:
         compacted_top: list[SliceItem] = []
         for idx, sl in enumerate(ranked_slices):
             if idx < 3 and sl.kind == "table" and sl.tokens > 160:
                 new_content = _compact_table_for_query(sl.content, query, url=doc.url or "")
                 if new_content != sl.content:
+                    q_hash = hashlib.sha1(new_content.encode("utf-8")).hexdigest()[:6]
+                    compacted_id = f"{sl.slice_id}~{q_hash}"[:MAX_SLICE_ID_CHARS]
                     compacted_top.append(
                         SliceItem(
-                            slice_id=sl.slice_id,
+                            slice_id=compacted_id,
                             kind=sl.kind,
                             title=sl.title,
                             content=new_content,
@@ -2532,15 +2615,16 @@ def slice_document(
         t = re.sub(r"\s*[-–|]\s*Wikipedia$", "", t, flags=re.I).strip() or t
         return clip_text(t, 64)
 
-    # Attach compact PEP front-matter provenance AFTER scoring so repeated header words never skew slice rank.
-    if pep_header_line and ranked_slices:
-        with_pep_hdr: list[SliceItem] = []
+    # Attach compact PEP / PDF cover provenance AFTER scoring so repeated header words never skew slice rank.
+    provenance_line = pep_header_line or pdf_cover_line
+    if provenance_line and ranked_slices:
+        with_hdr: list[SliceItem] = []
         for sl in ranked_slices:
-            if sl.slice_id == "dates-summary" or pep_header_line in sl.content[:220]:
-                with_pep_hdr.append(sl)
+            if sl.slice_id == "dates-summary" or provenance_line in sl.content[:260] or (pdf_cover_line and sl.title.lower().startswith("page 1")):
+                with_hdr.append(sl)
                 continue
-            new_c = f"{pep_header_line}\n\n{sl.content}"
-            with_pep_hdr.append(
+            new_c = f"{provenance_line}\n\n{sl.content}"
+            with_hdr.append(
                 SliceItem(
                     slice_id=sl.slice_id,
                     kind=sl.kind,
@@ -2552,7 +2636,22 @@ def slice_document(
                     warnings=sl.warnings,
                 )
             )
-        ranked_slices = with_pep_hdr
+        ranked_slices = with_hdr
+        # Also apply provenance line to uncompacted cached base slices so cold/cross-query /open matches.
+        if pep_header_line:
+            for sid, sl in list(all_slices_by_id.items()):
+                if sid != "dates-summary" and pep_header_line not in sl.content[:260]:
+                    new_c = f"{pep_header_line}\n\n{sl.content}"
+                    all_slices_by_id[sid] = SliceItem(
+                        slice_id=sl.slice_id,
+                        kind=sl.kind,
+                        title=sl.title,
+                        content=new_c,
+                        tokens=estimate_tokens(new_c),
+                        date=sl.date,
+                        trust_zone=sl.trust_zone,
+                        warnings=sl.warnings,
+                    )
 
     outline = [
         {
@@ -2566,4 +2665,4 @@ def slice_document(
     slices_by_id = {sl.slice_id: sl for sl in ranked_slices}
 
     combined_warnings.extend(slice_warnings)
-    return outline, slices_by_id, _dedup_warnings(combined_warnings)
+    return outline, slices_by_id, all_slices_by_id, _dedup_warnings(combined_warnings)

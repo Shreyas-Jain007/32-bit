@@ -2087,16 +2087,26 @@ def _search_iana_registry(query: str, deadline: float) -> list[dict[str, Any]]:
         return []
     scored.sort(key=lambda x: -x[0])
     _, best_label, best_slug, best_frag = scored[0]
-    csv_url = f"https://www.iana.org/assignments/{best_slug}/{best_frag}.csv" if best_frag else ""
     xhtml_url = f"https://www.iana.org/assignments/{best_slug}/{best_slug}.xhtml"
+    xml_url = f"https://www.iana.org/assignments/{best_slug}/{best_slug}.xml"
+    updated_date: str | None = None
     target_url = xhtml_url
     remaining = deadline - time.monotonic()
-    if csv_url and remaining >= 1.5:
+    if remaining >= 1.5:
         try:
             with _make_client(min(4.0, remaining)) as client:
-                r = client.head(csv_url)
-                if r.status_code == 200:
-                    target_url = csv_url
+                r = client.head(xhtml_url)
+                if r.status_code in (404, 410) and best_frag:
+                    csv_url = f"https://www.iana.org/assignments/{best_slug}/{best_frag}.csv"
+                    rc = client.head(csv_url)
+                    if rc.status_code == 200:
+                        target_url = csv_url
+                elif r.status_code == 200 and deadline - time.monotonic() >= 1.5:
+                    rx = client.get(xml_url, headers={"Range": "bytes=0-1024"})
+                    if rx.status_code in (200, 206):
+                        um = re.search(r"<updated>(\d{4}-\d{2}-\d{2})</updated>", rx.text[:1024])
+                        if um:
+                            updated_date = um.group(1)
         except Exception:
             pass
     return [
@@ -2104,7 +2114,7 @@ def _search_iana_registry(query: str, deadline: float) -> list[dict[str, Any]]:
             "url": target_url,
             "title": f"IANA Registry: {best_label}",
             "snippet": f"Official IANA {best_label} assignment registry ({best_slug}).",
-            "date": None,
+            "date": updated_date,
         }
     ]
 
