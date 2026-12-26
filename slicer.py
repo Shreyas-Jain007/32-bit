@@ -2046,6 +2046,49 @@ def slice_document(
                 if found_dates:
                     best_jd = max(found_dates)
                     dates = DateInfo(published=best_jd, updated=best_jd)
+        elif (
+            "csv" in ctype
+            or (doc.url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".csv")
+        ) and stripped_body:
+            import csv as _csv
+            import io as _io
+            try:
+                rows = [r for r in _csv.reader(_io.StringIO(stripped_body)) if any(cell.strip() for cell in r)]
+            except Exception:
+                rows = []
+            if len(rows) >= 2:
+                header = rows[0]
+                data_rows = rows[1:]
+                # Keep verbatim matching rows for large CSV registries (e.g. IANA status codes / charsets).
+                if len(data_rows) > 20 and query:
+                    q_low = query.lower()
+                    q_phrases = [
+                        tok for tok in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", q_low)
+                        if tok not in {
+                            "iana", "registry", "registries", "status", "code", "codes",
+                            "http", "character", "sets", "set", "reference", "references",
+                            "mibenum", "table", "list", "find", "official", "what", "which",
+                            "and", "the", "for", "with", "from",
+                        }
+                    ]
+                    matched_rows = [
+                        r for r in data_rows
+                        if any(p in " ".join(r).lower() for p in q_phrases)
+                    ]
+                    if matched_rows and len(matched_rows) <= 30:
+                        data_rows = matched_rows
+                # Render as clean Markdown table (chunking if still very large).
+                grid = [header] + data_rows[:120]
+                md = _render_md_table(grid, has_header_row=True)
+                if md:
+                    drafts.append(
+                        _DraftSlice(
+                            kind="table",
+                            title=clip_text("Registry Table", MAX_TITLE_CHARS),
+                            content=md,
+                            trust_zone="official",
+                        )
+                    )
         elif stripped_body:
             # Fast-path giant SEC EDGAR 10-K/10-Q HTML filings by isolating only matching statement tables.
             is_large_sec = (

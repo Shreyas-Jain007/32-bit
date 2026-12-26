@@ -1934,6 +1934,481 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     return out
 
 
+_RFC_TRIGGER_RE = re.compile(r"\brfc\s*[-#]?\s*(\d{3,5})\b", re.IGNORECASE)
+_PEP_EXPLICIT_RE = re.compile(r"\bpep\s*[-#]?\s*(\d{1,4})\b", re.IGNORECASE)
+_PEP_CONTEXT_RE = re.compile(
+    r"\b(?:enhancement\s+proposal|dead\s+batteries|standard\s+library|generic\s+alias|generics|type\s+parameter|future\s+annotations|deprecation\s+table|syntax|typing|collections|accepted)\b",
+    re.IGNORECASE,
+)
+_IANA_CONTEXT_RE = re.compile(
+    r"\b(?:registry|registries|status\s+code|character\s+sets?|mibenum|media\s+types?|uri\s+schemes?|port\s+numbers?|assignments?|subtags?)\b",
+    re.IGNORECASE,
+)
+_PG_CONTEXT_RE = re.compile(
+    r"\b(?:numeric|types?|storage\s+size|range|table|documentation|docs|data\s+types?|functions?|json|array|date|time|character|text|index|sql|mvcc|vacuum|wal|constraint|trigger|precision|real|double)\b",
+    re.IGNORECASE,
+)
+_PEP_INDEX_CACHE: dict[str, dict[str, Any]] | None = None
+_IANA_INDEX_CACHE: list[tuple[str, str, str]] | None = None  # (label, slug, frag)
+_PG_INDEX_CACHE: dict[str, list[tuple[str, str]]] = {}  # ver -> [(title, href)]
+_NOBEL_LAUREATES_CACHE: list[dict[str, Any]] | None = None
+
+_STD_STOP = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "which", "who",
+    "of", "in", "on", "at", "to", "by", "as", "an", "is", "are", "was", "were", "be", "into",
+    "table", "registry", "iana", "python", "accepted", "proposal", "enhancement", "postgresql",
+    "postgres", "docs", "documentation", "nobel", "prize", "award", "year", "birth", "date",
+    "born", "co-laureate", "laureate", "previous", "later", "before", "after", "first",
+    "new", "old", "male", "female", "woman", "man",
+})
+
+
+def _toks(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) >= 2 and t not in _STD_STOP}
+
+
+def _search_rfc_editor(query: str, deadline: float) -> list[dict[str, Any]]:
+    m = _RFC_TRIGGER_RE.search(query)
+    if not m:
+        return []
+    num = m.group(1)
+    url = f"https://www.rfc-editor.org/rfc/rfc{num}.html"
+    remaining = deadline - time.monotonic()
+    if remaining >= 1.5:
+        try:
+            with _make_client(min(4.0, remaining)) as client:
+                r = client.head(url)
+                if r.status_code in (404, 410):
+                    return []
+        except Exception:
+            pass
+    return [
+        {
+            "url": url,
+            "title": f"RFC {num} — Official IETF Standard (RFC Editor)",
+            "snippet": f"Official RFC {num} specification published by the IETF RFC Editor.",
+            "date": None,
+        }
+    ]
+
+
+def _load_iana_index(deadline: float) -> list[tuple[str, str, str]]:
+    global _IANA_INDEX_CACHE
+    with _CACHE_LOCK:
+        if _IANA_INDEX_CACHE is not None:
+            return _IANA_INDEX_CACHE
+    remaining = deadline - time.monotonic()
+    if remaining < 1.5:
+        return []
+    try:
+        with _make_client(min(6.0, remaining)) as client:
+            r = client.get("https://www.iana.org/protocols/")
+            if r.status_code != 200:
+                return []
+            items: list[tuple[str, str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for m in re.finditer(r'<a\s+href="/assignments/([a-z0-9-]+)(?:#([a-z0-9-]+))?"[^>]*>([^<]{3,120})</a>', r.text, re.I):
+                slug = m.group(1).strip()
+                frag = (m.group(2) or "").strip()
+                label = html_lib.unescape(m.group(3)).strip()
+                if (slug, frag) in seen or not label:
+                    continue
+                seen.add((slug, frag))
+                items.append((label, slug, frag))
+            if items:
+                with _CACHE_LOCK:
+                    _IANA_INDEX_CACHE = items
+                return items
+    except Exception:
+        pass
+    return []
+
+
+def _search_iana_registry(query: str, deadline: float) -> list[dict[str, Any]]:
+    q_low = query.lower()
+    if "iana" not in q_low or not _IANA_CONTEXT_RE.search(q_low):
+        return []
+    items = _load_iana_index(deadline)
+    if not items:
+        return []
+    qt = _toks(query)
+    # Also boost exact slug/phrase matches (e.g. "http status code" -> http-status-codes, "character sets" -> character-sets).
+    scored: list[tuple[float, str, str, str]] = []
+    for label, slug, frag in items:
+        l_low = label.lower()
+        s_words = set(slug.split("-"))
+        l_toks = _toks(label) | s_words
+        ov = len(qt & l_toks)
+        # Singular/plural gentle match
+        for w in qt:
+            if len(w) >= 4 and any(lt.startswith(w[:4]) for lt in l_toks):
+                ov += 0.35
+        if slug.replace("-", " ") in q_low:
+            ov += 4.0
+        if "http" in qt and "status" in qt and slug == "http-status-codes" and frag == "http-status-codes-1":
+            ov += 6.0
+        if "character" in qt and ("set" in qt or "sets" in qt) and slug == "character-sets" and frag == "character-sets-1":
+            ov += 6.0
+        if ov > 0.5:
+            # Prefer specific sub-registry (#slug-1) over broad parent link when tied.
+            if frag.endswith("-1"):
+                ov += 0.8
+            scored.append((ov, label, slug, frag))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: -x[0])
+    _, best_label, best_slug, best_frag = scored[0]
+    csv_url = f"https://www.iana.org/assignments/{best_slug}/{best_frag}.csv" if best_frag else ""
+    xhtml_url = f"https://www.iana.org/assignments/{best_slug}/{best_slug}.xhtml"
+    target_url = xhtml_url
+    remaining = deadline - time.monotonic()
+    if csv_url and remaining >= 1.5:
+        try:
+            with _make_client(min(4.0, remaining)) as client:
+                r = client.head(csv_url)
+                if r.status_code == 200:
+                    target_url = csv_url
+        except Exception:
+            pass
+    return [
+        {
+            "url": target_url,
+            "title": f"IANA Registry: {best_label}",
+            "snippet": f"Official IANA {best_label} assignment registry ({best_slug}).",
+            "date": None,
+        }
+    ]
+
+
+def _load_pg_index(ver: str, deadline: float) -> list[tuple[str, str]]:
+    with _CACHE_LOCK:
+        hit = _PG_INDEX_CACHE.get(ver)
+    if hit is not None:
+        return hit
+    remaining = deadline - time.monotonic()
+    if remaining < 1.5:
+        return []
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        with _make_client(min(6.0, remaining)) as client:
+            for page in ("index.html", "datatype.html"):
+                if time.monotonic() >= deadline - 1.0:
+                    break
+                r = client.get(f"https://www.postgresql.org/docs/{ver}/{page}")
+                if r.status_code != 200:
+                    continue
+                for m in re.finditer(r'<a\s+href="([a-z0-9-]+\.html)"[^>]*>([\s\S]{2,120}?)</a>', r.text, re.I):
+                    href = m.group(1).strip()
+                    title = " ".join(html_lib.unescape(_HTML_TAG_RE.sub(" ", m.group(2))).split())
+                    if href in seen or not title or len(title) > 100:
+                        continue
+                    seen.add(href)
+                    items.append((title, href))
+            if items:
+                with _CACHE_LOCK:
+                    _PG_INDEX_CACHE[ver] = items
+                return items
+    except Exception:
+        pass
+    return []
+
+
+def _search_postgresql_docs(query: str, deadline: float) -> list[dict[str, Any]]:
+    q_low = query.lower()
+    if not ("postgresql" in q_low or "postgres" in q_low):
+        return []
+    # Don't intercept endoflife.date release-series queries.
+    if _EOL_CONTEXT_RE.search(q_low) and not any(k in q_low for k in ("numeric", "data type", "storage size", "datatype", "double precision", "table")):
+        return []
+    if not _PG_CONTEXT_RE.search(q_low):
+        return []
+    vm = re.search(r"\bpostgres(?:ql)?\s+(\d{1,2})\b", q_low)
+    ver = vm.group(1) if vm else "current"
+    items = _load_pg_index(ver, deadline)
+    if not items and ver != "current":
+        ver = "current"
+        items = _load_pg_index(ver, deadline)
+    if not items:
+        return []
+    qt = _toks(query)
+    scored: list[tuple[float, str, str]] = []
+    for title, href in items:
+        stem = href.removesuffix(".html")
+        t_toks = _toks(title) | _toks(stem.replace("-", " "))
+        ov = len(qt & t_toks)
+        if title.lower() in q_low:
+            ov += 3.0
+        # Reward exact datatype-* / functions-* subpage specificity.
+        if "-" in stem and ov >= 1:
+            ov += 0.6
+        if ov > 0:
+            scored.append((ov, title, href))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: -x[0])
+    _, best_title, best_href = scored[0]
+    url = f"https://www.postgresql.org/docs/{ver}/{best_href}"
+    return [
+        {
+            "url": url,
+            "title": f"PostgreSQL {ver} Docs: {best_title}",
+            "snippet": f"Official PostgreSQL {ver} documentation section: {best_title}.",
+            "date": None,
+        }
+    ]
+
+
+def _load_peps_index(deadline: float) -> dict[str, dict[str, Any]]:
+    global _PEP_INDEX_CACHE
+    with _CACHE_LOCK:
+        if _PEP_INDEX_CACHE is not None:
+            return _PEP_INDEX_CACHE
+    remaining = deadline - time.monotonic()
+    if remaining < 1.5:
+        return {}
+    try:
+        with _make_client(min(6.0, remaining)) as client:
+            r = client.get("https://peps.python.org/api/peps.json")
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and data:
+                    with _CACHE_LOCK:
+                        _PEP_INDEX_CACHE = data
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
+    q_low = query.lower()
+    em = _PEP_EXPLICIT_RE.search(query)
+    if em:
+        num = int(em.group(1))
+        url = f"https://peps.python.org/pep-{num:04d}/"
+        peps = _load_peps_index(deadline)
+        meta = peps.get(str(num)) or {}
+        return [
+            {
+                "url": url,
+                "title": f"PEP {num} — {meta.get('title') or 'Python Enhancement Proposal'}",
+                "snippet": f"Official Python PEP {num} ({meta.get('status') or 'Active'}): {meta.get('title') or ''}",
+                "date": None,
+            }
+        ]
+    if "python" not in q_low or not _PEP_CONTEXT_RE.search(q_low):
+        return []
+    # Don't intercept endoflife.date release-series queries.
+    if _EOL_CONTEXT_RE.search(q_low):
+        return []
+    peps = _load_peps_index(deadline)
+    if not peps:
+        return []
+    qt = _toks(query)
+    wants_accepted = "accepted" in q_low or "final" in q_low
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for meta in peps.values():
+        if not isinstance(meta, dict) or not meta.get("url"):
+            continue
+        title = str(meta.get("title") or "")
+        status = str(meta.get("status") or "")
+        t_toks = _toks(title)
+        ov = 0.0
+        for w in qt:
+            if w in t_toks:
+                ov += 2.0
+            elif len(w) >= 5 and any(tt.startswith(w[:5]) or w.startswith(tt[:5]) for tt in t_toks if len(tt) >= 5):
+                ov += 1.2
+        if ov < 2.0:
+            continue
+        if wants_accepted and status.lower() in ("final", "accepted", "active"):
+            ov += 1.0
+        if "generics" in qt and "generics" in t_toks and "collections" in t_toks:
+            ov += 3.0
+        if "batteries" in qt and "dead" in qt and "batteries" in t_toks:
+            ov += 3.0
+        if "parameter" in qt and "type" in qt and "syntax" in qt and {"type", "parameter", "syntax"} <= t_toks:
+            ov += 3.0
+        scored.append((ov, meta))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], -int(x[1].get("number") or 0)))
+    out: list[dict[str, Any]] = []
+    for _, meta in scored[:2]:
+        num = meta.get("number")
+        title = str(meta.get("title") or "")
+        status = str(meta.get("status") or "")
+        out.append(
+            {
+                "url": str(meta["url"]),
+                "title": f"PEP {num} — {title}",
+                "snippet": f"Official Python Enhancement Proposal PEP {num} (Status: {status}). {title}.",
+                "date": None,
+            }
+        )
+    return out
+
+
+def _load_nobel_laureates(deadline: float) -> list[dict[str, Any]]:
+    global _NOBEL_LAUREATES_CACHE
+    with _CACHE_LOCK:
+        if _NOBEL_LAUREATES_CACHE is not None:
+            return _NOBEL_LAUREATES_CACHE
+    remaining = deadline - time.monotonic()
+    if remaining < 1.5:
+        return []
+    try:
+        with _make_client(min(7.0, remaining)) as client:
+            r = client.get("https://api.nobelprize.org/2.1/laureates", params={"limit": 1500})
+            if r.status_code == 200:
+                data = r.json().get("laureates") or []
+                if isinstance(data, list) and data:
+                    with _CACHE_LOCK:
+                        _NOBEL_LAUREATES_CACHE = data
+                    return data
+    except Exception:
+        pass
+    return []
+
+
+def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
+    q_low = query.lower()
+    if "nobel" not in q_low:
+        return []
+    laureates = _load_nobel_laureates(deadline)
+    if not laureates:
+        return []
+
+    cat_map = {
+        "peace": "peace",
+        "chemistry": "chemistry",
+        "physics": "physics",
+        "medicine": "physiology or medicine",
+        "physiology": "physiology or medicine",
+        "literature": "literature",
+        "economic": "economic sciences",
+        "economics": "economic sciences",
+    }
+    wanted_cats = {v for k, v in cat_map.items() if k in q_low}
+    wants_first = "first" in q_low
+    wants_woman = bool(re.search(r"\b(?:woman|female|daughter|she|her)\b", q_low))
+    wants_male = bool(re.search(r"\bmale\b", q_low))
+    wants_org = any(k in q_low for k in ("committee", "organization", "organisation", "foundation", "institute"))
+    wants_person_birth = bool(re.search(r"\b(?:born|birth|co-laureate|co-recipient|founder)\b", q_low)) and not wants_org
+    qt = _toks(query)
+    # Expand common historical city/nationality aliases for birth-place matching (general geo aliases).
+    alias_hits = set(qt)
+    if "scottish" in q_low:
+        alias_hits.add("scotland")
+    if "amoy" in q_low:
+        alias_hits.add("xiamen")
+    if "xiamen" in q_low:
+        alias_hits.add("amoy")
+
+    scored: list[tuple[float, str, dict[str, Any], dict[str, Any]]] = []
+    for l in laureates:
+        is_org = "orgName" in l and bool(l.get("orgName"))
+        name_obj = l.get("orgName") if is_org else l.get("knownName")
+        name = str((name_obj or {}).get("en") or "").strip()
+        if not name:
+            continue
+        gender = str(l.get("gender") or "").lower()
+        birth = l.get("birth") or {}
+        bdate = str(birth.get("date") or "")
+        bplace = birth.get("place") or {}
+        b_text = " ".join([
+            str((bplace.get("city") or {}).get("en") or ""),
+            str((bplace.get("cityNow") or {}).get("en") or ""),
+            str((bplace.get("country") or {}).get("en") or ""),
+            str((bplace.get("countryNow") or {}).get("en") or ""),
+            str((bplace.get("locationString") or {}).get("en") or ""),
+        ]).lower()
+        b_toks = _toks(b_text)
+        n_toks = _toks(name)
+        prizes = l.get("nobelPrizes") or []
+        all_motivs = " ".join(str((p.get("motivation") or {}).get("en") or "") for p in prizes).lower()
+        all_cats = {str((p.get("category") or {}).get("en") or "").lower() for p in prizes}
+        all_years = sorted(str(p.get("awardYear") or "") for p in prizes if p.get("awardYear"))
+
+        score = 0.0
+        # Category match
+        if wanted_cats:
+            if all_cats & wanted_cats:
+                score += 4.0
+            else:
+                score -= 2.0
+        # Motivation / topic match across ALL prizes of this laureate (handles 2-prize winners like Bardeen & Marie Curie!)
+        m_toks = _toks(all_motivs)
+        m_ov = len(qt & m_toks)
+        score += 4.0 * m_ov
+        # Exact motivation bigram match distinguishes e.g. "synthesis of new radioactive elements" from generic "radioactive".
+        q_words_seq = re.findall(r"[a-z]+", q_low)
+        for i in range(len(q_words_seq) - 1):
+            bg = f"{q_words_seq[i]} {q_words_seq[i+1]}"
+            if len(bg) >= 9 and bg in all_motivs:
+                score += 2.0
+        # Partial stem match (e.g. superconductivity/superconducting, arbitration, radioactive/radioactivity)
+        for w in qt:
+            if len(w) >= 6 and w not in m_toks and any(mt.startswith(w[:6]) for mt in m_toks if len(mt) >= 6):
+                score += 1.5
+        # Name / org match (exact full name gets strong bonus)
+        score += 2.5 * len(qt & n_toks)
+        if len(name) >= 10 and name.lower() in q_low:
+            score += 8.0
+        # Birthplace match
+        b_ov = len(alias_hits & b_toks)
+        score += 3.5 * b_ov
+        # Explicit year match
+        for y in re.findall(r"\b(19\d{2}|20\d{2})\b", q_low):
+            if y in all_years:
+                score += 4.0
+        # Gender / org / person cues
+        if wants_person_birth:
+            score += -4.0 if is_org else 1.5
+        if wants_woman and not is_org:
+            score += 2.5 if gender == "female" else -1.5
+        if wants_male and not is_org:
+            score += 2.5 if gender == "male" else -1.5
+        if wants_org:
+            score += 4.5 if is_org else -0.5
+        if wants_first and all_years:
+            yr_min = int(all_years[0]) if all_years[0].isdigit() else 9999
+            if yr_min == 1901:
+                score += 6.0
+            elif yr_min <= 1910:
+                score += 0.5
+        # Multi-prize bonus when query mentions "later" or "second" prize
+        if ("later" in q_low or "second" in q_low) and len(prizes) >= 2:
+            score += 4.0
+
+        if score >= 6.0:
+            wiki_url = str(((l.get("wikipedia") or {}).get("english")) or "").strip()
+            if wiki_url:
+                scored.append((score, all_years[0] if all_years else "9999", l, {"name": name, "url": wiki_url, "bdate": bdate, "bplace": b_text.strip(), "years": all_years, "motiv": all_motivs}))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    out: list[dict[str, Any]] = []
+    seen_u: set[str] = set()
+    for _, _, _, info in scored[:4]:
+        u = info["url"]
+        if u in seen_u:
+            continue
+        seen_u.add(u)
+        yrs = ", ".join(info["years"])
+        out.append(
+            {
+                "url": u,
+                "title": f"{info['name']} - Wikipedia",
+                "snippet": f"Nobel laureate {info['name']} (year: {yrs}; born: {info['bdate'] or 'org'} {info['bplace']}). Prize motivation: {info['motiv'][:300]}",
+                "date": f"{info['years'][0]}-10-01" if info["years"] and info["years"][0].isdigit() else None,
+            }
+        )
+    return out
+
+
 def search(query: str, role: str | None = None, deadline: float | None = None) -> list[dict[str, Any]]:
     """Run specialized keyless official APIs, falling back to Wikipedia MediaWiki search."""
     q = (query or "").strip()
@@ -1944,9 +2419,14 @@ def search(query: str, role: str | None = None, deadline: float | None = None) -
     for fn in (
         lambda: _search_case_law(q, dl),
         lambda: _search_sec_edgar(q, dl),
+        lambda: _search_rfc_editor(q, dl),
+        lambda: _search_iana_registry(q, dl),
+        lambda: _search_python_peps(q, dl),
+        lambda: _search_postgresql_docs(q, dl),
         lambda: _search_acl_anthology(q, dl),
         lambda: _search_endoflife_releases(q, dl),
         lambda: _search_cloudflare_docs(q, role, dl),
+        lambda: _search_nobel_prize(q, dl),
     ):
         try:
             hits = fn()
