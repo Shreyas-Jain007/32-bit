@@ -1919,6 +1919,8 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 20.0
         if sl.kind == "section" and sl.tokens <= 15 and len(slices) >= 3 and any(other.tokens >= 120 for other in slices):
             score -= 18.0
+        if sl.kind == "section" and sl.tokens <= 40 and "send feedback" in full_text and len(slices) >= 3 and any(other.tokens >= 120 for other in slices):
+            score -= 14.0
         # On pricing/review queries, prefer real unit-rate/service tables over narrative walkthrough examples or batch sub-products.
         if any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "review")):
             if re.search(r"\bpricing\s+example\s*:", full_text, re.I) and not re.search(r"\bexample\b", q_clean):
@@ -2453,6 +2455,144 @@ def slice_document_full(
             nb_merged.append(d0)
             ni += 1
         drafts = nb_merged
+
+    # 1. On technical reference docs, when a compact overview section (<= 420t) holds a summary table
+    #    and defers details to "following sections", append verbatim numeric limit/range sentences from
+    #    immediate child subsections so one /open delivers table + precision/scale/range bounds (<= 650t).
+    if len(drafts) >= 3:
+        ref_merged: list[_DraftSlice] = []
+        for ri, d0 in enumerate(drafts):
+            if (
+                d0.kind == "section"
+                and not d0.explicit_id
+                and "| --- |" in d0.content
+                and estimate_tokens(d0.content) <= 420
+                and re.search(r"\bfollowing\s+sections?\s+(?:describe|explain|cover|detail)", d0.content, re.I)
+            ):
+                extra_sents: list[str] = []
+                seen_s: set[str] = set()
+                cur_toks = estimate_tokens(d0.content)
+                for nxt in drafts[ri + 1 : ri + 6]:
+                    if nxt.kind != "section":
+                        continue
+                    for sent in re.split(r"(?<=[.!?])\s+|\n+", nxt.content):
+                        sc = " ".join(sent.split())
+                        if len(sc) < 20 or len(sc) > 220:
+                            continue
+                        if re.search(r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+)", sc, re.I):
+                            sk = sc.lower()[:55]
+                            if sk not in seen_s and sc not in d0.content:
+                                st = estimate_tokens(sc)
+                                if cur_toks + st <= 650:
+                                    seen_s.add(sk)
+                                    extra_sents.append(sc)
+                                    cur_toks += st
+                if extra_sents:
+                    d0 = _DraftSlice(
+                        kind=d0.kind,
+                        title=d0.title,
+                        content=d0.content + "\n\n" + "\n".join(extra_sents),
+                        trust_zone=d0.trust_zone,
+                        extra_warnings=d0.extra_warnings,
+                    )
+            ref_merged.append(d0)
+        drafts = ref_merged
+
+    # 2. On security-architecture docs, combine primary Isolation overview with V8/patch-gap SLA
+    #    when both fit within ~960t so one /open covers both sandboxing model and patch-gap SLA.
+    url_low_all = (doc.url or "").lower()
+    if len(drafts) >= 2 and ("security-model" in url_low_all or "/security" in url_low_all):
+        iso_i = -1
+        gap_i = -1
+        for di, dr in enumerate(drafts):
+            tl = dr.title.strip().lower()
+            if dr.kind == "section" and not dr.explicit_id:
+                if iso_i < 0 and tl in ("isolation", "sandboxing", "isolate security") and estimate_tokens(dr.content) <= 520:
+                    iso_i = di
+                elif gap_i < 0 and ("patch gap" in tl or "v8 bugs" in tl) and estimate_tokens(dr.content) <= 480:
+                    gap_i = di
+        if iso_i >= 0 and gap_i >= 0 and iso_i != gap_i:
+            comb_tok = estimate_tokens(drafts[iso_i].content) + estimate_tokens(drafts[gap_i].content)
+            if comb_tok <= 980:
+                drafts[gap_i] = _DraftSlice(
+                    kind="section",
+                    title=f"{drafts[iso_i].title} / {drafts[gap_i].title}",
+                    content=f"## {drafts[iso_i].title}\n{drafts[iso_i].content}\n\n## {drafts[gap_i].title}\n{drafts[gap_i].content}",
+                    trust_zone=drafts[gap_i].trust_zone,
+                    extra_warnings=(drafts[iso_i].extra_warnings or []) + (drafts[gap_i].extra_warnings or []) or None,
+                )
+
+    # 3. On pricing pages, merge adjacent primary product billing-model tables (e.g. "Services (Instance-based)" + "Services (Requests-based)")
+    #    when combined <= 650t so a single /open covers both primary billing modes.
+    if "/pricing" in url_low_all and len(drafts) >= 2:
+        pr_tbl_merged: list[_DraftSlice] = []
+        pi = 0
+        while pi < len(drafts):
+            d0 = drafts[pi]
+            if (
+                pi + 1 < len(drafts)
+                and d0.kind == "table"
+                and drafts[pi + 1].kind == "table"
+                and not d0.explicit_id
+                and not drafts[pi + 1].explicit_id
+                and "services (" in d0.title.lower()
+                and "services (" in drafts[pi + 1].title.lower()
+                and estimate_tokens(d0.content) + estimate_tokens(drafts[pi + 1].content) <= 650
+            ):
+                pr_tbl_merged.append(
+                    _DraftSlice(
+                        kind="table",
+                        title=clip_text("Services pricing (Instance-based & Requests-based)", MAX_TITLE_CHARS),
+                        content=f"### {d0.title}\n{d0.content}\n\n### {drafts[pi + 1].title}\n{drafts[pi + 1].content}",
+                        trust_zone=d0.trust_zone,
+                        extra_warnings=(d0.extra_warnings or []) + (drafts[pi + 1].extra_warnings or []) or None,
+                    )
+                )
+                pi += 2
+                continue
+            pr_tbl_merged.append(d0)
+            pi += 1
+        drafts = pr_tbl_merged
+
+    # 4. On multi-part pricing overview pages ("... (part 1/N)"), append unique verbatim unit-rate & free-tier
+    #    statements from later parts (capped <= 820t) so one /open includes actual unit rates alongside the model overview.
+    if "/pricing" in url_low_all and len(drafts) >= 3:
+        p1_idx = next((i for i, d in enumerate(drafts) if d.kind == "section" and "(part 1/" in d.title.lower()), -1)
+        if p1_idx >= 0 and estimate_tokens(drafts[p1_idx].content) <= 660:
+            rate_sents: list[str] = []
+            seen_r: set[str] = set()
+            rtok = estimate_tokens(drafts[p1_idx].content)
+            for other in drafts[p1_idx + 1 :]:
+                if other.kind != "section":
+                    continue
+                for seg in re.split(r"(?<=[.!?])\s+|\n+", other.content):
+                    sc = " ".join(seg.split())
+                    if len(sc) < 25 or len(sc) > 220:
+                        continue
+                    if re.search(
+                        r"(?:monthly\s+(?:compute|request)\s+price\s+is\s+\$0\.\d+|active\s+vcpu\s+price\s+is\s+\$|provisioned\s+concurrency\s+price\s+is\s+\$|ephemeral\s+storage\s+is\s+available|free\s+tier\s+provides\s+[\d,]+)",
+                        sc,
+                        re.I,
+                    ):
+                        # Trim worked-example prefix if present so only the verbatim rate clause is appended.
+                        m_rate = re.search(r"((?:The\s+)?(?:monthly\s+(?:compute|request)|active\s+vCPU|Provisioned\s+Concurrency)\s+price\s+is\s+\$[^.\n]+|\d+\s+MB\s+of\s+ephemeral\s+storage[^.\n]+)", sc, re.I)
+                        snip = m_rate.group(1).strip() if m_rate else sc
+                        sk = snip.lower()[:48]
+                        if sk not in seen_r and snip not in drafts[p1_idx].content:
+                            st = estimate_tokens(snip)
+                            if rtok + st <= 820:
+                                seen_r.add(sk)
+                                rate_sents.append(snip)
+                                rtok += st
+            if rate_sents:
+                d_p1 = drafts[p1_idx]
+                drafts[p1_idx] = _DraftSlice(
+                    kind=d_p1.kind,
+                    title=d_p1.title,
+                    content=d_p1.content + "\n\n**Unit rates & free tier:**\n" + "\n".join(f"- {s}" for s in rate_sents),
+                    trust_zone=d_p1.trust_zone,
+                    extra_warnings=d_p1.extra_warnings,
+                )
 
     # On Wikipedia articles, attach the compact leading infobox table directly onto the opening
     # prose lead section so a single /open returns both prose context AND exact infobox facts
