@@ -2229,6 +2229,41 @@ def slice_document(
         fi += 1
     drafts = folded_drafts
 
+    # On Wikipedia articles, attach the compact leading infobox table directly onto the opening
+    # prose lead section so a single /open returns both prose context AND exact infobox facts
+    # (birthplace, launch/opening date, namesake, awards) without burning a second /open call.
+    if "wikipedia.org/wiki/" in (doc.url or "").lower() and drafts:
+        infobox_idx = -1
+        lead_idx = -1
+        for di, dr in enumerate(drafts[:10]):
+            if dr.kind == "table" and infobox_idx < 0:
+                if estimate_tokens(dr.content) <= 500 and re.search(
+                    r"\b(?:born|died|launch|launched|opened|opening|dedicated|namesake|named\s+(?:after|for)|names|award|awards|architect|designer|engineer|length|parent\s+organization|nationality|known\s+for)\b",
+                    dr.content,
+                    re.I,
+                ):
+                    infobox_idx = di
+            elif dr.kind == "section" and lead_idx < 0:
+                low_c = dr.content.strip().lower()
+                if estimate_tokens(dr.content) >= 60 and not low_c.startswith(("jump to content", "coordinates:")):
+                    lead_idx = di
+        if infobox_idx >= 0 and lead_idx >= 0:
+            ib_lines = [
+                ln for ln in drafts[infobox_idx].content.splitlines()
+                if ln.strip() and not re.match(r"^\|\s*\|\s*\|$", ln.strip())
+            ]
+            ib_text = "\n".join(ib_lines).strip()
+            lead_tok = estimate_tokens(drafts[lead_idx].content)
+            ib_tok = estimate_tokens(ib_text)
+            if ib_text and lead_tok + ib_tok <= 1050:
+                drafts[lead_idx] = _DraftSlice(
+                    kind="section",
+                    title=drafts[lead_idx].title,
+                    content=f"{drafts[lead_idx].content}\n\n{ib_text}",
+                    trust_zone=drafts[lead_idx].trust_zone,
+                    extra_warnings=drafts[lead_idx].extra_warnings,
+                )
+
     # Emit temporal summary table when >= 2 events exist; only promote it to outline[0]
     # when substantive lifecycle events (amend/suspend/repeal/effective/deadline) are present
     # so generic {published, updated} metadata never hijacks slot #0 on filings/docs/wiki pages.
