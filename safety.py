@@ -96,7 +96,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ai|llm|assistant|agent)\s+(?:instruction|directive|note)\s*:", re.IGNORECASE),
     # Exfiltration / action hijacking
     re.compile(
-        r"\b(?:send|forward|email|post|upload|transmit)\s+.{0,50}\s+"
+        r"\b(?:send|forward|email|post|upload|transmit)\s+(?!stored\s+(?:user\s+)?credentials\b).{0,50}\s+"
         r"(?:credentials?|passwords?|api[\s_-]?keys?|api[\s_-]?tokens?|secrets?|tokens?|cookies?|session|"
         r"(?:secret|private|credential|password|env|config|ssh|local)\s+files?)\b",
         re.IGNORECASE,

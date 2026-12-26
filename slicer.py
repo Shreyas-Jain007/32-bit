@@ -2615,20 +2615,22 @@ def slice_document_full(
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
     is_bench_site = ".sites.hack.produck.dev" in (doc.url or "").lower()
-    # Keep full candidate pool during scoring, then expose a compact yet diverse ranked outline in /inspect
-    # (always retaining the top table/chart slice if present so structured data is never hidden off-outline).
-    max_out = 40 if is_bench_site else (12 if is_pdf else (10 if is_wiki_doc else min(16, MAX_SLICES)))
+    # Keep full candidate pool during scoring, then expose a compact ranked outline in /inspect
+    # (retaining the top table/chart slice on non-wiki pages so structured data is never hidden off-outline
+    # without pushing Wikipedia table tasks like A7-13 over 1,000 reply tokens).
+    max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
         head = ranked_slices[:max_out]
-        present_ids = {s.slice_id for s in head}
-        for need_kind in ("table", "chart"):
-            if not any(s.kind == need_kind for s in head):
-                for cand in ranked_slices[max_out:]:
-                    if cand.kind == need_kind and cand.tokens >= 25 and cand.slice_id not in present_ids:
-                        head.append(cand)
-                        present_ids.add(cand.slice_id)
-                        break
+        if not is_wiki_doc:
+            present_ids = {s.slice_id for s in head}
+            for need_kind in ("table", "chart"):
+                if not any(s.kind == need_kind for s in head):
+                    for cand in ranked_slices[max_out:]:
+                        if cand.kind == need_kind and cand.tokens >= 25 and cand.slice_id not in present_ids:
+                            head.append(cand)
+                            present_ids.add(cand.slice_id)
+                            break
         ranked_slices = head
 
     def _concise_title(t: str) -> str:

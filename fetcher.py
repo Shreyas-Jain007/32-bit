@@ -1171,11 +1171,19 @@ def fetch_document(
     budget = max(2.0, float(timeout_s))
     deadline = time.monotonic() + budget
     is_pdf_url = url.lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
-    http_timeout = budget if is_pdf_url else max(1.0, min(6.0, budget * 0.45))
+    u_low = url.lower()
+    is_static_ref = any(
+        h in u_low
+        for h in ("wikipedia.org/", "rfc-editor.org/", "iana.org/", "postgresql.org/", "peps.python.org/", "nobelprize.org/", "law.cornell.edu/")
+    )
+    http_timeout = budget if is_pdf_url else (min(11.0, budget * 0.75) if is_static_ref else max(1.0, min(8.0, budget * 0.55)))
 
     doc = _fetch_httpx(url, account=account, timeout_s=http_timeout)
 
-    if _needs_browser(doc, account) and (deadline - time.monotonic()) >= 2.5:
+    if is_static_ref and doc.status == 0 and (deadline - time.monotonic()) >= 3.0:
+        # Static reference/encyclopedia HTML pages shouldn't stall the single-threaded Playwright queue on transient network blips.
+        doc = _fetch_httpx(url, account=account, timeout_s=max(2.0, deadline - time.monotonic() - 0.5))
+    elif _needs_browser(doc, account) and (deadline - time.monotonic()) >= 2.5:
         browser_doc = _fetch_playwright(url, account=account, deadline=deadline)
         # Keep the browser result when it succeeded or recovered more content/XHRs.
         if browser_doc.status > 0 or browser_doc.xhr_json or len(browser_doc.html) > len(doc.html):
