@@ -105,10 +105,13 @@ _CACHE_MAX = 128
 _VARIANT_CACHE_MAX = 512
 _PAGE_CACHE_TTL_S = 180.0
 _DOC_CACHE_MAX = 16
+_DOC_CACHE_TTL_S = 180.0
+_MAX_CONCURRENT_HEAVY = 16
 _page_cache: OrderedDict[tuple[str, str], tuple[dict[str, SliceItem], list[WarningItem], float]] = OrderedDict()
 _variant_cache: OrderedDict[tuple[str, str, str], tuple[SliceItem, list[WarningItem], float]] = OrderedDict()
-_doc_cache: OrderedDict[tuple[str, str], FetchedDoc] = OrderedDict()
+_doc_cache: OrderedDict[tuple[str, str], tuple[FetchedDoc, float]] = OrderedDict()
 _cache_lock = threading.Lock()
+_heavy_sem: asyncio.Semaphore | None = None
 _fetch_locks_guard = threading.Lock()
 _fetch_locks: dict[tuple[str, str], threading.Lock] = {}
 
@@ -119,9 +122,11 @@ _in_flight_lock = threading.Lock()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global _heavy_sem
     loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=48, thread_name_prefix="agent-search")
     loop.set_default_executor(executor)
+    _heavy_sem = asyncio.Semaphore(_MAX_CONCURRENT_HEAVY)
     # Pre-warm dateparser regex compilation once at startup to avoid ~4-5s GIL stall on first concurrent /inspect.
     try:
         dates.extract_dates("<html><head><meta property='og:updated_time' content='2026-12-16T19:38:01.954-0800'></head></html>", "https://example.com/")
@@ -343,10 +348,17 @@ def _run_find(req: FindRequest, account: AccountCreds | None) -> list[dict[str, 
 
 
 def _doc_cache_get(key: tuple[str, str]) -> FetchedDoc | None:
-    value = _doc_cache.get(key)
-    if value is not None:
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _doc_cache.get(key)
+        if entry is None:
+            return None
+        doc, expires_at = entry
+        if now >= expires_at:
+            _doc_cache.pop(key, None)
+            return None
         _doc_cache.move_to_end(key)
-    return value
+        return doc
 
 
 def _doc_cache_put(key: tuple[str, str], doc: FetchedDoc) -> None:
@@ -354,10 +366,12 @@ def _doc_cache_put(key: tuple[str, str], doc: FetchedDoc) -> None:
         return
     if any(w.code == "partial" for w in doc.warnings):
         return
-    _doc_cache[key] = doc
-    _doc_cache.move_to_end(key)
-    while len(_doc_cache) > _DOC_CACHE_MAX:
-        _doc_cache.popitem(last=False)
+    expires_at = time.monotonic() + _DOC_CACHE_TTL_S
+    with _cache_lock:
+        _doc_cache[key] = (doc, expires_at)
+        _doc_cache.move_to_end(key)
+        while len(_doc_cache) > _DOC_CACHE_MAX:
+            _doc_cache.popitem(last=False)
 
 
 def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
@@ -571,8 +585,14 @@ async def inspect(request: Request) -> JSONResponse:
         is_pdf_req = (req.url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
         inspect_timeout_s = 19.5 if is_pdf_req else (SOFT_TIMEOUT_S + 2.0)
         try:
+            async def _exec_inspect():
+                if _heavy_sem is not None:
+                    async with _heavy_sem:
+                        return await asyncio.to_thread(_run_inspect_pipeline_full, req.url, req.query, account)
+                return await asyncio.to_thread(_run_inspect_pipeline_full, req.url, req.query, account)
+
             outline, trimmed_slices, all_slices, warnings, _status = await asyncio.wait_for(
-                asyncio.to_thread(_run_inspect_pipeline_full, req.url, req.query, account),
+                _exec_inspect(),
                 timeout=inspect_timeout_s,
             )
         except asyncio.TimeoutError:

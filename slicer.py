@@ -1923,6 +1923,10 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         if any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "review")):
             if re.search(r"\bpricing\s+example\s*:", full_text, re.I) and not re.search(r"\bexample\b", q_clean):
                 score -= 6.0
+            if len(re.findall(r"[×*]\s*\d|charges\s*=", full_text, re.I)) >= 3 and not re.search(r"\bexample\b", q_clean):
+                score -= 4.5
+            if "(part 1/" in title_low and re.search(r"\bpriced\s+per\b|\bcharges\s+you\s+only\b|\bfree\s+tier\b", full_text, re.I):
+                score += 5.0
             if re.search(r"(?:\bper\s+(?:1m|million|gb-?second|vcpu-?second|gib-?second)\b|\bfree\s+tier\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
                 score += 4.5
             if sl.kind == "table":
@@ -2611,12 +2615,21 @@ def slice_document_full(
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
     is_bench_site = ".sites.hack.produck.dev" in (doc.url or "").lower()
-    # Keep full candidate pool during scoring, then expose only the top-ranked slices in /inspect
-    # on open-web pages (cuts outline bloat ~85%), while preserving full slices on benchmark sites (B3-1).
-    max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
+    # Keep full candidate pool during scoring, then expose a compact yet diverse ranked outline in /inspect
+    # (always retaining the top table/chart slice if present so structured data is never hidden off-outline).
+    max_out = 40 if is_bench_site else (12 if is_pdf else (10 if is_wiki_doc else min(16, MAX_SLICES)))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
-        ranked_slices = ranked_slices[:max_out]
+        head = ranked_slices[:max_out]
+        present_ids = {s.slice_id for s in head}
+        for need_kind in ("table", "chart"):
+            if not any(s.kind == need_kind for s in head):
+                for cand in ranked_slices[max_out:]:
+                    if cand.kind == need_kind and cand.tokens >= 25 and cand.slice_id not in present_ids:
+                        head.append(cand)
+                        present_ids.add(cand.slice_id)
+                        break
+        ranked_slices = head
 
     def _concise_title(t: str) -> str:
         t = re.sub(r"^[^—–]{4,80}\s*[-–|]\s*Wikipedia\s*[—–-]+\s*", "", t, flags=re.I).strip() or t
