@@ -1848,6 +1848,8 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
                 score += 4.0
             if any(k in q_unique for k in ("birth", "born")) and ("| born |" in full_text or re.search(r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:1[5-9]\d{2}|20\d{2})\b", full_text, re.I) or re.search(r"\(\s*(?:[a-z]+\s+\d{1,2},?\s+|\d{1,2}\s+[a-z]+\s+)?(?:1[5-9]\d{2}|20\d{2})\s*[–—-]", full_text, re.I)):
                 score += 12.0
+                if "| born |" in full_text:
+                    score += 8.0
         if any(k in q_unique for k in ("namesake", "origin", "etymology", "named")):
             if re.search(r"\b(?:named\s+(?:after|for|in\s+honou?r\s+of)|bears?\s+the\s+name|origin\s+of\s+(?:the\s+)?name)\b", full_text, re.I):
                 score += 6.0
@@ -1879,6 +1881,8 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 25.0
         if base_title in ("table of contents", "contents", "on this page") or sl.content.lstrip().lower().startswith("table of contents\n"):
             score -= 15.0
+        if base_title == "abstract" and any(k in q_unique for k in ("runtime", "version", "annotations", "implementation", "evaluated")):
+            score -= 6.0
         if sl.kind == "table" and re.search(r"\bprev\b.*\bup\b.*\bhome\b.*\bnext\b", full_text, re.I) and sl.tokens <= 80:
             score -= 15.0
         if sl.kind == "table" and any(k in q_unique for k in ("table", "storage", "size", "range", "deprecated", "deprecation", "modules", "numeric", "real", "double", "precision")):
