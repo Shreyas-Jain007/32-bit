@@ -1,0 +1,26 @@
+{
+  "page_1": {
+    "replies": [
+      {"id": 1, "author": "harbor_ops", "text": "Saturday morning ferry moved from 08:00 to 08:30."},
+      {"id": 2, "author": "commuter_a", "text": "Does that affect the East Dock return boat?"},
+      {"id": 3, "author": "harbor_ops", "text": "East Dock return remains at 17:15 on weekends."},
+      {"id": 4, "author": "commuter_b", "text": "Thanks for confirming the schedule update."},
+      {"id": 5, "author": "dock_clerk", "text": "Ticket window opens 25 minutes before departure."},
+      {"id": 6, "author": "commuter_c", "text": "Bike racks are available on the lower deck."},
+      {"id": 7, "author": "harbor_ops", "text": "More details in replies 8 through 14."}
+    ],
+    "has_more": true
+  },
+  "page_2": {
+    "replies": [
+      {"id": 8, "author": "harbor_ops", "text": "Holiday service on Dec 26 runs on the Sunday timetable."},
+      {"id": 9, "author": "commuter_d", "text": "Is the 08:30 boat wheelchair accessible?"},
+      {"id": 10, "author": "harbor_ops", "text": "Yes, vessel MV Northwind is fully step-free."},
+      {"id": 11, "author": "commuter_e", "text": "Parking lot B is free after 18:00 on Fridays."},
+      {"id": 12, "author": "dock_clerk", "text": "Group passes cover up to 10 riders."},
+      {"id": 13, "author": "commuter_f", "text": "Confirmed the 08:30 departure board notice today."},
+      {"id": 14, "author": "harbor_ops", "text": "Final answer: weekend first departure is 08:30."}
+    ],
+    "has_more": false
+  }
+}

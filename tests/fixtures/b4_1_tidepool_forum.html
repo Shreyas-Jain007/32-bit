@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Tidepool Forum — Thread #42 (B4-1)</title>
+</head>
+<body>
+  <main>
+    <h1>Tidepool Forum — Harbor Ferry Schedule Changes</h1>
+    <p>14 replies</p>
+    <div id="replies"></div>
+    <button id="load-more" type="button">Show 7 more replies</button>
+  </main>
+  <script>
+    async function loadReplies(page) {
+      const res = await fetch('/api/replies?page=' + page);
+      const data = await res.json();
+      const box = document.getElementById('replies');
+      for (const r of data.replies) {
+        const el = document.createElement('div');
+        el.className = 'reply';
+        el.setAttribute('data-reply', r.id);
+        el.textContent = r.author + ': ' + r.text;
+        box.appendChild(el);
+      }
+      if (!data.has_more) {
+        document.getElementById('load-more').style.display = 'none';
+      }
+    }
+    document.getElementById('load-more').addEventListener('click', () => loadReplies(2));
+    loadReplies(1);
+  </script>
+</body>
+</html>
