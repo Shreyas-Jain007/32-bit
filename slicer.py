@@ -1930,6 +1930,18 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 18.0
         if sl.kind == "section" and sl.tokens <= 40 and "send feedback" in full_text and len(slices) >= 3 and any(other.tokens >= 120 for other in slices):
             score -= 14.0
+        # Demote short generic site-wide promo/CTA/footer blurbs when real article content exists.
+        if (
+            sl.kind == "section"
+            and sl.tokens <= 70
+            and len(slices) >= 3
+            and re.search(
+                r"\b(?:see\s+them\s+all\s+presented\s+here|subscribe\s+to\s+our|follow\s+us\s+on|all\s+rights\s+reserved|sign\s+up\s+for\s+our\s+newsletter)\b",
+                full_text,
+                re.I,
+            )
+        ):
+            score -= 12.0
         # On pricing/review queries, prefer real unit-rate/service tables over narrative walkthrough examples or batch sub-products.
         if any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "review")):
             if re.search(r"\bpricing\s+example\s*:", full_text, re.I) and not re.search(r"\bexample\b", q_clean):

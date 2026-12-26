@@ -262,7 +262,11 @@ def _extract_visible_text(html: str) -> str:
         idx = html.lower().find("<html")
         if idx != -1:
             html = html[idx:]
-    soup = BeautifulSoup(html, "lxml")
+    stripped = html.lstrip()
+    if stripped.startswith("<?xml") and "<html" not in html[:1024].lower():
+        soup = BeautifulSoup(html, "xml")
+    else:
+        soup = BeautifulSoup(html, "lxml")
     for tag in soup.find_all(["script", "style", "noscript", "template"]):
         tag.decompose()
     return soup.get_text(" ", strip=True)
@@ -370,7 +374,11 @@ def _reply_count_mismatch(html: str, visible: str) -> bool:
     claimed = int(match.group(1))
     if claimed < 2:
         return False
-    soup = BeautifulSoup(html, "lxml")
+    stripped = html.lstrip()
+    if stripped.startswith("<?xml") and "<html" not in html[:1024].lower():
+        soup = BeautifulSoup(html, "xml")
+    else:
+        soup = BeautifulSoup(html, "lxml")
     found = 0
     for el in soup.find_all(["div", "article", "li", "section"]):
         if el.has_attr("data-reply") or el.has_attr("data-comment-id"):
