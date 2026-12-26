@@ -2483,11 +2483,15 @@ def slice_document_full(
                         sc = " ".join(sent.split())
                         if len(sc) < 20 or len(sc) > 220:
                             continue
-                        if re.search(r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+)", sc, re.I):
+                        if re.search(
+                            r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+|ieee\s+754|binary\s+digits|\b(?:24|53)\s*(?:bits?|binary)|precision\s+(?:1\s+to\s+24|25\s+to\s+53))",
+                            sc,
+                            re.I,
+                        ):
                             sk = sc.lower()[:55]
                             if sk not in seen_s and sc not in d0.content:
                                 st = estimate_tokens(sc)
-                                if cur_toks + st <= 650:
+                                if cur_toks + st <= 760:
                                     seen_s.add(sk)
                                     extra_sents.append(sc)
                                     cur_toks += st
@@ -2518,10 +2522,34 @@ def slice_document_full(
         if iso_i >= 0 and gap_i >= 0 and iso_i != gap_i:
             comb_tok = estimate_tokens(drafts[iso_i].content) + estimate_tokens(drafts[gap_i].content)
             if comb_tok <= 980:
+                sec_body = f"## {drafts[iso_i].title}\n{drafts[iso_i].content}\n\n## {drafts[gap_i].title}\n{drafts[gap_i].content}"
+                sec_title = f"{drafts[iso_i].title} / {drafts[gap_i].title}"
+                # Also attach concise Spectre / side-channel mitigation bullets if present and within ~1120t.
+                spectre_sents: list[str] = []
+                seen_sp: set[str] = set()
+                cur_sec_tok = estimate_tokens(sec_body)
+                for sp in drafts:
+                    if sp.kind != "section" or sp is drafts[iso_i] or sp is drafts[gap_i]:
+                        continue
+                    if "spectre" in sp.title.lower() or "spectre" in sp.content.lower():
+                        for seg in re.split(r"(?<=[.!?])\s+|\n+", sp.content):
+                            sc = " ".join(seg.split())
+                            if len(sc) < 25 or len(sc) > 220:
+                                continue
+                            if re.search(r"\b(?:spectre|side-?channel|timers?|date\.now|dypris|dynamic\s+process\s+isolation|v8\s+sandbox|multi-?thread)", sc, re.I):
+                                sk = sc.lower()[:50]
+                                if sk not in seen_sp and sc not in sec_body:
+                                    st = estimate_tokens(sc)
+                                    if cur_sec_tok + st <= 1120 and len(spectre_sents) < 4:
+                                        seen_sp.add(sk)
+                                        spectre_sents.append(sc)
+                                        cur_sec_tok += st
+                if spectre_sents:
+                    sec_body += "\n\n## Spectre & side-channel mitigations\n" + "\n".join(spectre_sents)
                 drafts[gap_i] = _DraftSlice(
                     kind="section",
-                    title=f"{drafts[iso_i].title} / {drafts[gap_i].title}",
-                    content=f"## {drafts[iso_i].title}\n{drafts[iso_i].content}\n\n## {drafts[gap_i].title}\n{drafts[gap_i].content}",
+                    title=sec_title,
+                    content=sec_body,
                     trust_zone=drafts[gap_i].trust_zone,
                     extra_warnings=(drafts[iso_i].extra_warnings or []) + (drafts[gap_i].extra_warnings or []) or None,
                 )
@@ -2541,10 +2569,32 @@ def slice_document_full(
         if inst_i >= 0 and req_i >= 0 and inst_i != req_i:
             comb_pr = estimate_tokens(drafts[inst_i].content) + estimate_tokens(drafts[req_i].content)
             if comb_pr <= 650:
+                merged_tbl = f"### {drafts[inst_i].title}\n{drafts[inst_i].content}\n\n### {drafts[req_i].title}\n{drafts[req_i].content}"
+                ft_sents: list[str] = []
+                seen_ft: set[str] = set()
+                cur_ft_tok = estimate_tokens(merged_tbl)
+                for other in drafts:
+                    if other is drafts[inst_i] or other is drafts[req_i]:
+                        continue
+                    if "free tier" in other.title.lower() or "free tier" in other.content.lower():
+                        for seg in re.split(r"(?<=[.!?])\s+|\n+", other.content):
+                            sc = " ".join(seg.split())
+                            if len(sc) < 18 or len(sc) > 220:
+                                continue
+                            if re.search(r"(?:free\s+tier|first\s+[\d,.]+\s*(?:million|k|m)?\s*(?:requests|vcpu|gib|gb-?s)|always\s+free|\b180,000\b|\b360,000\b|\b2\s+million\b|\b400,000\b)", sc, re.I):
+                                sk = sc.lower()[:50]
+                                if sk not in seen_ft and sc not in merged_tbl:
+                                    st = estimate_tokens(sc)
+                                    if cur_ft_tok + st <= 820 and len(ft_sents) < 4:
+                                        seen_ft.add(sk)
+                                        ft_sents.append(sc)
+                                        cur_ft_tok += st
+                if ft_sents:
+                    merged_tbl += "\n\n### Free tier\n" + "\n".join(ft_sents)
                 drafts[inst_i] = _DraftSlice(
                     kind="table",
                     title=clip_text("Services pricing (Instance-based & Requests-based)", MAX_TITLE_CHARS),
-                    content=f"### {drafts[inst_i].title}\n{drafts[inst_i].content}\n\n### {drafts[req_i].title}\n{drafts[req_i].content}",
+                    content=merged_tbl,
                     trust_zone=drafts[inst_i].trust_zone,
                     extra_warnings=(drafts[inst_i].extra_warnings or []) + (drafts[req_i].extra_warnings or []) or None,
                 )
