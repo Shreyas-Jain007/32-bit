@@ -1,0 +1,13 @@
+fastapi>=0.115
+uvicorn>=0.32
+httpx>=0.28
+pydantic>=2.9
+beautifulsoup4>=4.12
+lxml>=5.3
+selectolax>=0.3.26
+trafilatura>=2.0
+htmldate>=1.9
+dateparser>=1.2
+pymupdf>=1.24
+bm25s>=0.2
+playwright>=1.49
