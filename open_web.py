@@ -1290,6 +1290,24 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         ]
         if filtered:
             out = filtered
+    # Return only the exact canonical page for structured Olympics/FIFA/Census single-table queries
+    # so agents don't burn thousands of tokens inspecting neighboring years or overview articles.
+    is_exact_census = bool(re.search(r"\b(?:19|20)\d{2}\b.*\bcensus\b", q_low))
+    if out and (is_olympics_medals or is_wc_standings or is_exact_census):
+        if is_olympics_medals:
+            canon = [it for it in out if "medal table" in it["title"].lower() and re.search(rf"\b{olympics_m.group(1)}\b", it["title"])]
+            if canon:
+                return canon[:1]
+        elif is_wc_standings:
+            canon = [it for it in out if it["title"].lower() == f"{wc_m.group(1)} fifa world cup - wikipedia"]
+            if canon:
+                return canon[:1]
+        elif is_exact_census and primary_ent:
+            yr_m = re.search(r"\b((?:19|20)\d{2})\b", q_low)
+            if yr_m:
+                canon = [it for it in out if yr_m.group(1) in it["title"] and "census" in it["title"].lower()]
+                if canon:
+                    return canon[:1]
     return out
 
 

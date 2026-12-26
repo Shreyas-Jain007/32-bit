@@ -1716,6 +1716,13 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
     if not q_clean:
         return [_ZONE_PRIORITY.get(s.trust_zone, 0.0) for s in slices]
 
+    # Parse optional "as of <Month> <Day>, <Year>" temporal cutoff for release-history pages.
+    as_of_iso = ""
+    _mo_map = {"january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12}
+    _am = re.search(r"\bas\s+of\s+(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.?\s+([0-3]?\d),?\s+((?:19|20)\d{2})\b", q_clean)
+    if _am:
+        as_of_iso = f"{int(_am.group(3)):04d}-{_mo_map[_am.group(1)]:02d}-{int(_am.group(2)):02d}"
+
     q_tokens = _tokenize_query(q_clean)
     q_unique = list(dict.fromkeys(q_tokens))
     q_bigrams = [f"{q_tokens[i]} {q_tokens[i + 1]}" for i in range(len(q_tokens) - 1)]
@@ -1848,8 +1855,21 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             if _CORNELL_CAPTION_RE.search(sl.content[:1400]):
                 score -= 10.0
         if asks_case_holding and sl.kind == "section" and sl.tokens >= 80:
-            if re.search(r"\b(?:we\s+(?:therefore\s+)?hold|must\s+first\s+be\s+informed|no\s+official,\s+high\s+or\s+petty|we\s+conclude|it\s+is\s+the\s+rule|clear\s+and\s+unequivocal)\b", full_text, re.I):
+            if re.search(r"\b(?:we\s+(?:therefore\s+)?hold|must\s+first\s+be\s+informed|no\s+official,\s+high\s+or\s+petty|we\s+conclude|it\s+is\s+the\s+rule|clear\s+and\s+unequivocal|cannot\s+be\s+assured\s+a\s+fair\s+trial|too\s+poor\s+to\s+hire|essential\s+to\s+fair\s+trials|fundamental\s+and\s+essential)\b", full_text, re.I):
                 score += 4.5
+        # Demote checksum / tarball download blocks on software release notes (e.g. ruby-lang.org SHA256).
+        if re.search(r"\b(?:sha256|sha512|sha1)\s*:", full_text) or ".tar.gz" in full_text or ".tar.xz" in full_text:
+            score -= 8.0
+        # Boost release-announcement lead / exact release-date headings on release-note queries.
+        if any(k in q_unique for k in ("release", "released", "announcement", "notes", "series", "initial", "stable")):
+            if re.search(r"\bposted\s+by\b|\bpleased\s+to\s+announce\b|\bwe\s+are\s+pleased\b", full_text, re.I):
+                score += 7.0
+            if re.search(r"\breleased\s+(?:20\d{2}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+20\d{2})\b", title_low):
+                score += 5.0
+                if as_of_iso:
+                    _rm = re.search(r"\breleased\s+(20\d{2}-\d{2}-\d{2})\b", title_low)
+                    if _rm:
+                        score += -12.0 if _rm.group(1) > as_of_iso else 4.0
         if "accepted" in q_unique and ("paper" in q_unique or "papers" in q_unique):
             if re.search(
                 r"\b(?:in\s+total|overall|accepted)\b.{0,100}\b\d[\d,]{2,}\b.{0,60}\b(?:papers?|main\s+conference|findings)\b",
@@ -1880,24 +1900,37 @@ _TABLE_QUERY_ENTITY_SKIP = frozenset({
 })
 
 
-def _compact_table_for_query(content: str, query: str) -> str:
-    """Keep header + separator + verbatim matching entity rows when a table has >15 data rows."""
+def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
+    """Keep header + separator + verbatim matching entity rows when a large non-financial table has >10 data rows."""
     if not query or "|" not in content:
         return content
-    lines = content.splitlines()
-    if len(lines) < 18 or not lines[0].lstrip().startswith("|") or not re.match(r"^\|\s*:?---", lines[1].lstrip()):
+    # Never drop line items from SEC financial statements (need full statement context).
+    if "sec.gov/archives/edgar/" in (url or "").lower():
         return content
-    header_lines = lines[:2]
-    data_lines = lines[2:]
-    if len(data_lines) <= 15:
+    if re.search(r"\$\s*in\s+(?:millions|thousands|billions)|consolidated\s+balance\s+sheets?|statements?\s+of\s+financial\s+position", content[:240], re.I):
+        return content
+    lines = content.splitlines()
+    # Skip short non-table preamble lines (e.g. "[edit]\n\n") before markdown table header.
+    hdr_idx = -1
+    for i in range(min(5, len(lines) - 1)):
+        if lines[i].lstrip().startswith("|") and re.match(r"^\|\s*:?---", lines[i + 1].lstrip()):
+            hdr_idx = i
+            break
+    if hdr_idx < 0:
+        return content
+    header_lines = lines[hdr_idx : hdr_idx + 2]
+    data_lines = lines[hdr_idx + 2 :]
+    if len(data_lines) <= 10:
         return content
     # Extract capitalized entity names from the query (e.g. Michigan, France, Ukraine, Japan, Spain, Croatia, Morocco, Saskatchewan).
     entities = []
     for m in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b", query):
         ev = m.group(1).strip()
-        if ev.lower() not in _TABLE_QUERY_ENTITY_SKIP and ev.lower() not in entities:
-            entities.append(ev.lower())
-    # Also match single non-skip entity tokens inside multi-word phrases (e.g. "Canada" skipped, "Saskatchewan" kept).
+        ev_low = ev.lower()
+        if ev_low in _TABLE_QUERY_ENTITY_SKIP or ev_low == "united states":
+            continue
+        if ev_low not in entities:
+            entities.append(ev_low)
     if not entities:
         for w in re.findall(r"\b[A-Z][a-z]{2,}\b", query):
             if w.lower() not in _TABLE_QUERY_ENTITY_SKIP and w.lower() not in entities:
@@ -1911,7 +1944,6 @@ def _compact_table_for_query(content: str, query: str) -> str:
             matched.append(ln)
     if not matched or len(matched) > 8:
         return content
-    # Preserve any explicit summary row only when query asks for comparison/totals and it's 1 row.
     out_lines = list(header_lines) + matched
     if len(out_lines) < len(lines) - 3:
         return "\n".join(out_lines)
@@ -2117,6 +2149,10 @@ def slice_document(
             slice_id = f"{_KIND_PREFIX[draft.kind]}-{counters[draft.kind]:03d}"[:MAX_SLICE_ID_CHARS]
 
         content, trunc_warnings = _truncate_slice_content(draft.content)
+        # Preserve exact release-date heading verbatim inside section content when heading carries a release date (e.g. go.dev/doc/devel/release).
+        if draft.kind == "section" and draft.title and re.search(r"\breleased\s+20\d{2}-\d{2}-\d{2}\b", draft.title, re.I):
+            if draft.title not in content:
+                content = f"{draft.title}\n\n{content}"
         item_warnings = list(draft.extra_warnings or []) + trunc_warnings
         slice_warnings.extend(trunc_warnings)
         attached_date = _attach_date(draft.title, content, dates)
@@ -2142,12 +2178,12 @@ def slice_document(
     ranked_indices = sorted(range(len(built_slices)), key=lambda i: (-scores[i], i))
     ranked_slices = [built_slices[i] for i in ranked_indices]
 
-    # Compact huge tables (>15 rows) down to header + verbatim matching entity rows on top hit.
+    # Compact large non-financial tables (>10 rows) down to header + verbatim matching entity rows on top hits.
     if query and ranked_slices:
         compacted_top: list[SliceItem] = []
         for idx, sl in enumerate(ranked_slices):
-            if idx < 3 and sl.kind == "table" and sl.tokens > 220:
-                new_content = _compact_table_for_query(sl.content, query)
+            if idx < 3 and sl.kind == "table" and sl.tokens > 160:
+                new_content = _compact_table_for_query(sl.content, query, url=doc.url or "")
                 if new_content != sl.content:
                     compacted_top.append(
                         SliceItem(
@@ -2172,18 +2208,23 @@ def slice_document(
             ranked_slices = ranked_slices + [dates_summary_item]
 
     is_wiki_doc = "wikipedia.org" in (doc.url or "").lower()
-    max_out = 40 if is_pdf else (60 if is_wiki_doc else MAX_SLICES)
+    # Keep full candidate pool during scoring, then expose only the top-ranked slices in /inspect
+    # so outline JSON doesn't bloat token budgets (e.g. 60-slice Wikipedia outlines cost ~1,500 tokens each!).
+    max_out = 10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
         ranked_slices = ranked_slices[:max_out]
-        if not is_pdf and not is_wiki_doc:
-            slice_warnings.append(WarningItem("partial", f"Outline trimmed from {total_slices} to {max_out} slices."))
+
+    def _concise_title(t: str) -> str:
+        t = re.sub(r"^[^—–]{4,80}\s*[-–|]\s*Wikipedia\s*[—–-]+\s*", "", t, flags=re.I).strip() or t
+        t = re.sub(r"\s*[-–|]\s*Wikipedia$", "", t, flags=re.I).strip() or t
+        return clip_text(t, 64)
 
     outline = [
         {
             "slice_id": sl.slice_id,
             "kind": sl.kind,
-            "title": sl.title,
+            "title": _concise_title(sl.title),
             "tokens": sl.tokens,
         }
         for sl in ranked_slices
