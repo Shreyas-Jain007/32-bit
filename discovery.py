@@ -938,7 +938,48 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
     except Exception:
         pass
 
-    # 2. General web search via configured API key (Brave / Exa / Tavily) for all unseen open-web domains.
+    # 2. Check Wikipedia canonical/structured hits (Olympics/FIFA/Census tables, exact entity, verified namesake hop)
+    # before general web search so SEO blogs/forums/mirrors never displace canonical encyclopedic tables.
+    wiki_items: list[dict[str, Any]] = []
+    try:
+        import open_web
+
+        wiki_items = open_web._search_wikipedia(q, deadline)
+        q_low = q.lower()
+        is_canon_table = bool(
+            re.search(r"\b(?:19|20)\d{2}\b.*\b(?:olympics?|fifa\s+world\s+cup|census)\b", q_low)
+            and any(k in q_low for k in ("medal", "standings", "goals", "population", "census", "all rounds"))
+        )
+        is_verified_hop = bool(
+            wiki_items
+            and any(str(it.get("snippet") or "").startswith("Hop path:") or "Named after " in str(it.get("snippet") or "") for it in wiki_items[:2])
+        )
+        is_exact_wiki = bool(
+            len(wiki_items) == 1
+            and "wikipedia.org/wiki/" in str(wiki_items[0].get("url") or "")
+            and not any(k in q_low for k in ("review", "pricing", "paid plan", "limits", "launch", "production", "blog", "tutorial", "docs"))
+        )
+        if wiki_items and (is_canon_table or is_verified_hop or is_exact_wiki):
+            out_w: list[_RawCandidate] = []
+            for it in wiki_items:
+                u = str(it.get("url") or "").strip()
+                t = str(it.get("title") or "").strip()
+                if not u or not _is_http_url(u):
+                    continue
+                out_w.append(
+                    _RawCandidate(
+                        url=u,
+                        title=t or u,
+                        snippet=str(it.get("snippet") or "")[:MAX_SNIPPET_INTERNAL_CHARS],
+                        date=_parse_date_str(it.get("date")) if it.get("date") else None,
+                    )
+                )
+            if out_w:
+                return out_w
+    except Exception:
+        pass
+
+    # 3. General web search via configured API key (Brave / Exa / Tavily) for all unseen open-web domains & reviews.
     if brave_key or exa_key or tavily_key:
         remaining = deadline - time.monotonic()
         if remaining > 1.0:
@@ -968,7 +1009,7 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
                         resp = client.post(
                             "https://api.exa.ai/search",
                             headers={"x-api-key": exa_key, "Content-Type": "application/json"},
-                            json={"query": q, "numResults": MAX_RESULTS},
+                            json={"query": q, "numResults": 5},
                         )
                         if resp.status_code == 200:
                             cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
@@ -982,7 +1023,7 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
                         resp = client.post(
                             "https://api.tavily.com/search",
                             headers={"Content-Type": "application/json"},
-                            json={"api_key": tavily_key, "query": q, "max_results": 6},
+                            json={"api_key": tavily_key, "query": q, "max_results": 5},
                         )
                         if resp.status_code == 200:
                             cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
@@ -991,13 +1032,10 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
                     except Exception:
                         pass
 
-    # 3. Fallback to Wikipedia MediaWiki search (with infobox + 2-hop traversal).
-    try:
-        import open_web
-
-        items = open_web._search_wikipedia(q, deadline)
+    # 4. Fallback to non-canonical Wikipedia results when no search API returned hits.
+    if wiki_items:
         out: list[_RawCandidate] = []
-        for it in items:
+        for it in wiki_items:
             u = str(it.get("url") or "").strip()
             t = str(it.get("title") or "").strip()
             if not u or not _is_http_url(u):
@@ -1012,8 +1050,6 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
             )
         if out:
             return out
-    except Exception:
-        pass
 
     return []
 
