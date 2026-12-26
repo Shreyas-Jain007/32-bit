@@ -860,6 +860,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     wc_m = re.search(r"\b((?:19|20)\d{2})\b.*\bfifa\s+world\s+cup\b", query, re.I)
     if wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")):
         entities.insert(0, f"{wc_m.group(1)} FIFA World Cup")
+    is_olympics_medals = bool(olympics_m and re.search(r"\bmedals?\b", query, re.I))
+    is_wc_standings = bool(wc_m and any(k in q_low for k in ("standings", "all rounds", "goals", "gf", "ga")))
 
     with _make_client(min(6.0, remaining)) as client:
         # Step 1: exact canonical entity lookup via opensearch (e.g. "Eiffel Tower", "Statue of Liberty", "Harvard University").
@@ -952,6 +954,12 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         if asks_river and any(m in t_low for m in ("provincial park", "highway ", "general election", "list of ")):
             continue
         if asks_river and "lake" in t_low and "lake" not in q_toks:
+            continue
+        if is_olympics_medals and " at the " in t_low:
+            continue
+        if is_wc_standings and (t_low.endswith(" final") or "qualification" in t_low):
+            continue
+        if "plot to blow up" in t_low:
             continue
         raw_snip = extracts.get(title) or by_title.get(title) or ""
         # Skip untagged disambiguation / surname / given-name pages (e.g. "Eiffel -> ... may refer to:").
