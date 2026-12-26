@@ -884,6 +884,8 @@ def _score_wiki_link(
         src_low_s = source_title.lower().strip()
         if any(p in t_low for p in ("adaptations of ", "characters in ", "political geography of ", "themes in ", "conservation-restoration of ")):
             score -= 6.0
+        if ("(book)" in t_low and "book" not in query_low) or (" station" in t_low and not any(w in query_low for w in ("station", "subway", "metro", "train"))):
+            score -= 8.0
         if src_low_s in t_low and any(sfx in t_low for sfx in (" film)", " tv ", " museum", " national monument", " station", " programme)", " series)")):
             score -= 5.0
         elif src_low_s not in t_low:
@@ -2389,9 +2391,42 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
             score += 4.0
 
         if score >= 6.0:
-            wiki_url = str(((l.get("wikipedia") or {}).get("english")) or "").strip()
-            if wiki_url:
-                scored.append((score, all_years[0] if all_years else "9999", l, {"name": name, "url": wiki_url, "bdate": bdate, "bplace": b_text.strip(), "years": all_years, "motiv": all_motivs}))
+            # Pick best-matching official nobelprize.org ".../facts/" URL(s) from the API links[].
+            scored_prizes: list[tuple[float, str, str, str]] = []
+            for p in prizes:
+                pmotiv = str((p.get("motivation") or {}).get("en") or "").lower()
+                pcat = str((p.get("category") or {}).get("en") or "").lower()
+                pyear = str(p.get("awardYear") or "")
+                facts_url = ""
+                for lk in (p.get("links") or []):
+                    href = str(lk.get("href") or "").strip()
+                    if href.startswith("https://www.nobelprize.org/prizes/") and "/facts/" in href:
+                        facts_url = href
+                        break
+                if not facts_url:
+                    continue
+                pm_toks = _toks(pmotiv)
+                ps = 3.0 * len(qt & pm_toks) + (2.0 if pcat in wanted_cats else 0.0)
+                if pyear and pyear in q_low:
+                    ps += 4.0
+                if wants_first and pyear == "1901":
+                    ps += 3.0
+                for w in qt:
+                    if len(w) >= 6 and w not in pm_toks and any(mt.startswith(w[:6]) for mt in pm_toks if len(mt) >= 6):
+                        ps += 1.5
+                scored_prizes.append((ps, pyear, facts_url, pmotiv))
+            scored_prizes.sort(key=lambda x: (-x[0], x[1]))
+            target_urls: list[str] = []
+            if scored_prizes:
+                target_urls.append(scored_prizes[0][2])
+                if ("later" in q_low or "second" in q_low or "previous" in q_low) and len(scored_prizes) >= 2:
+                    target_urls.append(scored_prizes[1][2])
+            else:
+                wiki_url = str(((l.get("wikipedia") or {}).get("english")) or "").strip()
+                if wiki_url:
+                    target_urls.append(wiki_url)
+            if target_urls:
+                scored.append((score, all_years[0] if all_years else "9999", l, {"name": name, "urls": target_urls, "bdate": bdate, "bplace": b_text.strip(), "years": all_years, "motiv": all_motivs}))
 
     if not scored:
         return []
@@ -2401,19 +2436,20 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen_u: set[str] = set()
     for _, _, _, info in scored[:limit]:
-        u = info["url"]
-        if u in seen_u:
-            continue
-        seen_u.add(u)
         yrs = ", ".join(info["years"])
-        out.append(
-            {
-                "url": u,
-                "title": f"{info['name']} - Wikipedia",
-                "snippet": f"Nobel laureate {info['name']} (year: {yrs}; born: {info['bdate'] or 'org'} {info['bplace']}). Prize motivation: {info['motiv'][:300]}",
-                "date": f"{info['years'][0]}-10-01" if info["years"] and info["years"][0].isdigit() else None,
-            }
-        )
+        for u in info["urls"]:
+            if u in seen_u:
+                continue
+            seen_u.add(u)
+            is_np = "nobelprize.org/" in u
+            out.append(
+                {
+                    "url": u,
+                    "title": f"{info['name']} — Nobel Prize Facts" if is_np else f"{info['name']} - Wikipedia",
+                    "snippet": f"Nobel laureate {info['name']} (year: {yrs}; born: {info['bdate'] or 'org'} {info['bplace']}). Prize motivation: {info['motiv'][:300]}",
+                    "date": f"{info['years'][0]}-10-01" if info["years"] and info["years"][0].isdigit() else None,
+                }
+            )
     return out
 
 

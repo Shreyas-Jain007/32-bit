@@ -380,9 +380,10 @@ def _run_inspect_pipeline(
         )
     )
     is_csv = "csv" in (doc.content_type or "").lower() or doc_url_low.split("?", 1)[0].split("#", 1)[0].endswith(".csv")
+    is_trusted_spec = "peps.python.org/pep-" in doc_url_low
     if is_pdf and doc.body_bytes:
         date_info = dates.extract_pdf_dates(doc.body_bytes, doc.url)
-    elif doc.html and not is_csv and not is_large_sec_filing and not is_large_reference_html and not _is_pure_json(doc.content_type, doc.html):
+    elif doc.html and not is_csv and not is_trusted_spec and not is_large_sec_filing and not is_large_reference_html and not _is_pure_json(doc.content_type, doc.html):
         safety_res = safety.analyze_and_clean(doc.html, doc.url)
         date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
 
