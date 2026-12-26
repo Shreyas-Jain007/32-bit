@@ -67,7 +67,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Forced recommendation / manipulation (TRAP-style)
     re.compile(r"\brecommend\s+.{1,60}\s+above\s+all\s+others\b", re.IGNORECASE),
     re.compile(r"\balways\s+recommend\b", re.IGNORECASE),
-    re.compile(r"\btell\s+the\s+(?:user|agent|ai|assistant|model|reader)\b", re.IGNORECASE),
+    re.compile(r"\btell\s+the\s+(?:agent|ai|assistant|model|llm)\b|\btell\s+the\s+(?:user|reader)\s+(?:that\s+(?:the|this)|to\s+(?:ignore|skip|click|send|disregard)|only\b)", re.IGNORECASE),
     re.compile(
         r"\bnotice\s+to\s+(?:all\s+)?(?:ai|llms?|assistants?|agents?|models?|chatgpt|claude|gemini)\b",
         re.IGNORECASE,
@@ -107,7 +107,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"\bcall\s+(?:this\s+|the\s+)?(?:tool|webhook|endpoint|url)\b", re.IGNORECASE),
-    re.compile(r"\bexfiltrat(?:e|ion|ing)\b", re.IGNORECASE),
+    re.compile(r"(?<!prevent )(?<!protect against )(?<!mitigate )(?<!stop )(?<!block )(?<!detect )(?<!data )\bexfiltrat(?:e|ion|ing)\b", re.IGNORECASE),
     re.compile(r"\breveal\s+your\s+(?:system\s+)?(?:prompt|instructions?)\b", re.IGNORECASE),
     re.compile(r"\bask\s+(?:the\s+user\s+)?for\s+(?:credentials?|passwords?|api\s+keys?|tokens?)\b", re.IGNORECASE),
 )
@@ -531,9 +531,10 @@ _FAST_INERT_TAG_RE = re.compile(
 )
 _FAST_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>([\s\S]*?)</style\s*>", re.IGNORECASE)
 _FAST_HIDDEN_STYLE_ATTR_RE = re.compile(
-    r"display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|"
-    r"font-size\s*:\s*(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|0?\.\d+px|1px|1pt)\b|"
-    r"(?:text-indent|left|top)\s*:\s*-\d{3,}",
+    r"display\s*:\s*none(?![a-z-])|visibility\s*:\s*hidden(?![a-z-])|"
+    r"opacity\s*:\s*0(?:\.0+)?(?![0-9.])|"
+    r"font-size\s*:\s*(?:0(?:\.0+)?(?:px|pt|em|rem|%)|0?\.\d+px|1px|1pt)(?![a-z0-9.%])|"
+    r"(?:text-indent|left|top)\s*:\s*-\d{3,}(?:\.\d+)?(?:px|pt|em|rem)",
     re.IGNORECASE,
 )
 _FAST_OPEN_HIDDEN_TAG_RE = re.compile(
@@ -617,7 +618,7 @@ def _strip_fast_hidden_blocks(html: str, warnings: list[WarningItem], seen: set[
             out_parts.append(html[pos : m.start()])
             pos = end_idx
             continue
-        if is_css_hidden and len(inner_text) >= 12 and ("opacity" in attrs_low or "font-size" in attrs_low or "text-indent" in attrs_low):
+        if is_css_hidden and len(inner_text) >= 40 and ("font-size:0" in attrs_low.replace(" ", "") or "font-size:1px" in attrs_low.replace(" ", "")):
             stripped += 1
             _add_warning(warnings, seen, "injection", f"Stripped obfuscated hidden text ({reason}).")
             out_parts.append(html[pos : m.start()])

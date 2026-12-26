@@ -365,15 +365,17 @@ def _get_fetch_lock(key: tuple[str, str]) -> threading.Lock:
 
 
 def _large_html_dates_sample(raw_html: str, cleaned_html: str) -> str:
-    """Keep <head>, JSON-LD, top body, and footer tail so dates extraction stays fast on large HTML."""
-    head_slice = cleaned_html[:28_000]
-    tail_slice = cleaned_html[-10_000:] if len(cleaned_html) > 38_000 else ""
-    parts = [head_slice]
-    if tail_slice:
-        parts.append(tail_slice)
-    ld_blocks = _LD_JSON_SCRIPT_RE.findall(raw_html[:120_000])
+    """Keep <head>, JSON-LD, and footer modification notice so large HTML avoids pulling random body years."""
+    parts: list[str] = []
+    head_m = re.search(r"<head\b[^>]*>[\s\S]{0,40000}?</head>", cleaned_html, re.IGNORECASE)
+    if head_m:
+        parts.append(head_m.group(0))
+    ld_blocks = _LD_JSON_SCRIPT_RE.findall(raw_html[:150_000])
     if ld_blocks:
         parts.extend(ld_blocks)
+    foot_m = re.search(r"<footer\b[^>]*>[\s\S]{0,12000}?</footer>", cleaned_html, re.IGNORECASE)
+    if foot_m:
+        parts.append(foot_m.group(0))
     return "\n".join(parts)
 
 

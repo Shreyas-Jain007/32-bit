@@ -1905,6 +1905,8 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 6.0
         if sl.kind == "table" and re.search(r"\bprev\b.*\bup\b.*\bhome\b.*\bnext\b", full_text, re.I) and sl.tokens <= 80:
             score -= 15.0
+        if base_title in ("what's next", "whats next", "next steps", "see also", "related topics", "additional resources", "further reading", "external links", "references"):
+            score -= 12.0
         # Demote generic web-doc boilerplate (CC license footers, markdown toggle links, tiny navbars/calculator blurbs).
         if re.search(r"\bcreative\s+commons\s+attribution\s+4\.0\s+license\b", full_text, re.I) and sl.tokens <= 120:
             score -= 25.0
@@ -2638,20 +2640,19 @@ def slice_document_full(
             )
         ranked_slices = with_hdr
         # Also apply provenance line to uncompacted cached base slices so cold/cross-query /open matches.
-        if pep_header_line:
-            for sid, sl in list(all_slices_by_id.items()):
-                if sid != "dates-summary" and pep_header_line not in sl.content[:260]:
-                    new_c = f"{pep_header_line}\n\n{sl.content}"
-                    all_slices_by_id[sid] = SliceItem(
-                        slice_id=sl.slice_id,
-                        kind=sl.kind,
-                        title=sl.title,
-                        content=new_c,
-                        tokens=estimate_tokens(new_c),
-                        date=sl.date,
-                        trust_zone=sl.trust_zone,
-                        warnings=sl.warnings,
-                    )
+        for sid, sl in list(all_slices_by_id.items()):
+            if sid != "dates-summary" and provenance_line not in sl.content[:260] and not (pdf_cover_line and sl.title.lower().startswith("page 1")):
+                new_c = f"{provenance_line}\n\n{sl.content}"
+                all_slices_by_id[sid] = SliceItem(
+                    slice_id=sl.slice_id,
+                    kind=sl.kind,
+                    title=sl.title,
+                    content=new_c,
+                    tokens=estimate_tokens(new_c),
+                    date=sl.date,
+                    trust_zone=sl.trust_zone,
+                    warnings=sl.warnings,
+                )
 
     outline = [
         {
