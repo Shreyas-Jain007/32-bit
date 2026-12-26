@@ -503,7 +503,8 @@ def _fetch_httpx(
     target_host = _host_of(url)
     current_url = url
     visited: set[str] = set()
-    deadline = time.monotonic() + max(1.0, timeout_s)
+    effective_timeout = max(timeout_s, 18.0) if urlsplit(url).path.lower().endswith(".pdf") else timeout_s
+    deadline = time.monotonic() + max(1.0, effective_timeout)
     warnings: list[WarningItem] = []
     same_origin_cookies: dict[str, str] = (
         _parse_cookie_header(account.cookie) if (account and account.cookie) else {}
