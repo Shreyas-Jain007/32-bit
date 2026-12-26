@@ -150,6 +150,10 @@ _SHARED_HTTP_CLIENT: httpx.Client | None = None
 _WATCH_LOCK = threading.Lock()
 _WATCH_HASHES: OrderedDict[str, str] = OrderedDict()
 
+# Fair-access throttle for SEC EDGAR (max ~7 req/s aggregate across threads).
+_SEC_RATE_LOCK = threading.Lock()
+_SEC_LAST_REQ = 0.0
+
 
 def close_http_client() -> None:
     """Close the shared httpx client pool cleanly (useful for shutdown/tests)."""
@@ -219,9 +223,16 @@ def _decode_body(body: bytes, header_ctype: str | None) -> str:
             enc = m.group(1).strip()
     enc = enc or "utf-8"
     try:
-        return body.decode(enc, errors="replace")
+        decoded = body.decode(enc, errors="replace")
     except LookupError:
-        return body.decode("utf-8", errors="replace")
+        decoded = body.decode("utf-8", errors="replace")
+    # Unwrap SEC EDGAR SGML <DOCUMENT>...<TEXT><html>... wrapper cleanly.
+    if decoded.lstrip().startswith("<DOCUMENT>"):
+        idx = decoded.lower().find("<html")
+        if idx != -1:
+            end_idx = decoded.lower().rfind("</html>")
+            decoded = decoded[idx : end_idx + 7] if end_idx != -1 else decoded[idx:]
+    return decoded
 
 
 def _is_http_url(url: str) -> bool:
@@ -247,6 +258,10 @@ def _scrub(text: str, account: AccountCreds | None) -> str:
 def _extract_visible_text(html: str) -> str:
     if not html:
         return ""
+    if html.lstrip().startswith("<DOCUMENT>"):
+        idx = html.lower().find("<html")
+        if idx != -1:
+            html = html[idx:]
     soup = BeautifulSoup(html, "lxml")
     for tag in soup.find_all(["script", "style", "noscript", "template"]):
         tag.decompose()
@@ -488,7 +503,8 @@ def _fetch_httpx(
     target_host = _host_of(url)
     current_url = url
     visited: set[str] = set()
-    deadline = time.monotonic() + max(1.0, timeout_s)
+    effective_timeout = max(timeout_s, 18.0) if urlsplit(url).path.lower().endswith(".pdf") else timeout_s
+    deadline = time.monotonic() + max(1.0, effective_timeout)
     warnings: list[WarningItem] = []
     same_origin_cookies: dict[str, str] = (
         _parse_cookie_header(account.cookie) if (account and account.cookie) else {}
@@ -508,8 +524,23 @@ def _fetch_httpx(
         visited.add(current_url)
 
         req_headers: dict[str, str] = {}
+        cur_host = _host_of(current_url)
+        # SEC EDGAR requires a descriptive User-Agent with contact info + fair-access spacing.
+        if cur_host == "sec.gov" or cur_host.endswith(".sec.gov"):
+            sec_email = os.environ.get("SEC_CONTACT_EMAIL", "research@32bit-search.org")
+            req_headers["User-Agent"] = f"32bitAgentSearch/1.0 {sec_email}"
+            global _SEC_LAST_REQ
+            with _SEC_RATE_LOCK:
+                now = time.monotonic()
+                wait = 0.14 - (now - _SEC_LAST_REQ)
+                if wait > 0:
+                    time.sleep(wait)
+                _SEC_LAST_REQ = time.monotonic()
+        # Cloudflare developer docs serve crisp Markdown natively via Accept negotiation.
+        if cur_host == "developers.cloudflare.com":
+            req_headers["Accept"] = "text/markdown, text/html;q=0.9, */*;q=0.8"
         # Scope account & chained cookies strictly to the original requested hostname.
-        if same_origin_cookies and _host_of(current_url) == target_host:
+        if same_origin_cookies and cur_host == target_host:
             req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in same_origin_cookies.items())
 
         try:
@@ -1139,7 +1170,8 @@ def fetch_document(
 
     budget = max(2.0, float(timeout_s))
     deadline = time.monotonic() + budget
-    http_timeout = max(1.0, min(6.0, budget * 0.45))
+    is_pdf_url = url.lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
+    http_timeout = budget if is_pdf_url else max(1.0, min(6.0, budget * 0.45))
 
     doc = _fetch_httpx(url, account=account, timeout_s=http_timeout)
 
