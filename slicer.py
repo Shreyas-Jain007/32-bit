@@ -1885,7 +1885,7 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 8.0
         # Boost release-announcement lead / exact release-date headings on release-note queries.
         if any(k in q_unique for k in ("release", "released", "announcement", "notes", "series", "initial", "stable")):
-            if re.search(r"\bposted\s+by\b|\bpleased\s+to\s+announce\b|\bwe\s+are\s+pleased\b", full_text, re.I):
+            if re.search(r"\bposted\s+by\b|\bpleased\s+to\s+announce\b|\bwe\s+are\s+pleased\b|\bis\s+released\b|\bteam\s+is\s+(?:excited|pleased|happy)\s+to\s+release\b", full_text, re.I):
                 score += 7.0
             if re.search(r"\breleased\s+(?:20\d{2}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+20\d{2})\b", title_low):
                 score += 5.0

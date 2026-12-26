@@ -609,10 +609,25 @@ def _load_sqlite_minor_releases(client: httpx.Client) -> list[tuple[str, str]]:
 
 def _resolve_official_release_url(client: httpx.Client, slug: str, cyc: str, rdate_s: str, raw_link: str) -> tuple[str, str]:
     """Return verified official upstream (url, exact_date_iso) for a software cycle when available."""
-    if slug == "go":
-        return (f"https://go.dev/doc/devel/release", rdate_s)
     if slug == "django" and cyc:
         return (f"https://docs.djangoproject.com/en/{cyc}/releases/{cyc}/", rdate_s)
+    if slug == "go" and re.fullmatch(r"\d+\.\d+", cyc):
+        cache_key = f"go_blog:{cyc}:{rdate_s}"
+        with _CACHE_LOCK:
+            if cache_key in _OFFICIAL_REL_CACHE:
+                hit = _OFFICIAL_REL_CACHE[cache_key]
+                return hit if hit else ("https://go.dev/doc/devel/release", rdate_s)
+        found_go: tuple[str, str] | None = None
+        for cand in (f"https://go.dev/blog/go{cyc}", f"https://go.dev/doc/go{cyc}"):
+            try:
+                if client.head(cand).status_code == 200:
+                    found_go = (cand, rdate_s)
+                    break
+            except Exception:
+                continue
+        with _CACHE_LOCK:
+            _OFFICIAL_REL_CACHE[cache_key] = found_go
+        return found_go if found_go else ("https://go.dev/doc/devel/release", rdate_s)
     if raw_link and "__LATEST__" not in raw_link:
         return (raw_link, rdate_s)
     cache_key = f"{slug}:{cyc}:{rdate_s}"
