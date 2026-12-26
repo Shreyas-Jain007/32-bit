@@ -1914,6 +1914,23 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         ]
         if filtered:
             out = filtered
+    # Drop irrelevant derivative Wikipedia pages ((book), subway stations, or verbose location-duplicate titles).
+    if out:
+        asks_book = any(w in q_low for w in ("book", "novel", "author"))
+        asks_station = any(w in q_low for w in ("station", "subway", "metro", "train"))
+        pruned: list[dict[str, Any]] = []
+        exact_has_ent = bool(primary_ent and any(it["title"].lower() == f"{primary_ent} - wikipedia" for it in out))
+        for it in out:
+            tl = re.sub(r"\s*[-–|]\s*wikipedia$", "", it["title"].strip(), flags=re.I).strip().lower()
+            if not asks_book and "(book)" in tl:
+                continue
+            if not asks_station and (" station" in tl and "space station" not in tl):
+                continue
+            if exact_has_ent and primary_ent and tl != primary_ent and tl.startswith(primary_ent + " ") and " in " in tl:
+                continue
+            pruned.append(it)
+        if pruned:
+            out = pruned
     # Return only the exact canonical page for structured Olympics/FIFA/Census single-table queries
     # so agents don't burn thousands of tokens inspecting neighboring years or overview articles.
     if out and (is_olympics_medals or is_wc_standings or is_exact_census):
@@ -2187,6 +2204,21 @@ def _load_peps_index(deadline: float) -> dict[str, dict[str, Any]]:
     return {}
 
 
+def _parse_pep_date(raw: Any) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    m = re.match(r"^\s*(\d{1,2})-([A-Za-z]{3,9})-(\d{4})\s*$", raw)
+    if not m:
+        return None
+    mo = _MONTH_MAP.get(m.group(2).lower())
+    if not mo:
+        return None
+    try:
+        return dt.date(int(m.group(3)), mo, int(m.group(1))).isoformat()
+    except ValueError:
+        return None
+
+
 def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
     q_low = query.lower()
     em = _PEP_EXPLICIT_RE.search(query)
@@ -2200,7 +2232,7 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
                 "url": url,
                 "title": f"PEP {num} — {meta.get('title') or 'Python Enhancement Proposal'}",
                 "snippet": f"Official Python PEP {num} ({meta.get('status') or 'Active'}): {meta.get('title') or ''}",
-                "date": None,
+                "date": _parse_pep_date(meta.get("created")),
             }
         ]
     if "python" not in q_low or not _PEP_CONTEXT_RE.search(q_low):
@@ -2252,7 +2284,7 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
                 "url": str(meta["url"]),
                 "title": f"PEP {num} — {title}",
                 "snippet": f"Official Python Enhancement Proposal PEP {num} (Status: {status}). {title}.",
-                "date": None,
+                "date": _parse_pep_date(meta.get("created")),
             }
         )
     return out

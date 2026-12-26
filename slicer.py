@@ -1885,6 +1885,16 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             score -= 6.0
         if sl.kind == "table" and re.search(r"\bprev\b.*\bup\b.*\bhome\b.*\bnext\b", full_text, re.I) and sl.tokens <= 80:
             score -= 15.0
+        # Demote generic web-doc boilerplate (CC license footers, markdown toggle links, tiny navbars/calculator blurbs).
+        if re.search(r"\bcreative\s+commons\s+attribution\s+4\.0\s+license\b", full_text, re.I) and sl.tokens <= 120:
+            score -= 25.0
+        if sl.tokens <= 30 and re.search(r"\b(?:view\s+a\s+markdown\s+version|pricing\s+calculator\s+to\s+estimate)\b", full_text, re.I):
+            score -= 25.0
+        if sl.tokens <= 55 and re.search(r"\boverview\s*-\s*features\s*-\s*pricing\b", full_text, re.I):
+            score -= 20.0
+        if sl.kind == "table" and any(k in q_unique for k in ("pricing", "price", "cost", "plan", "paid", "limits", "quotas", "review")):
+            if re.search(r"(?:\$\s*\d|\bgib\b|\bvcpu\b|\bfree\s+tier\b|\bmillion\s+requests?\b|\breq-?based\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
+                score += 10.0
         if sl.kind == "table" and any(k in q_unique for k in ("table", "storage", "size", "range", "deprecated", "deprecation", "modules", "numeric", "real", "double", "precision")):
             if re.search(r"\b(?:storage\s+size|deprecated|module|double\s+precision|smallint|bigint|numeric)\b", full_text, re.I):
                 score += 12.0
@@ -2324,6 +2334,44 @@ def slice_document(
                 pep_merged.append(d1)
                 qi += 1
             drafts = pep_merged
+
+    # On official Nobel Foundation facts pages, merge the concise Facts card with adjacent Life / Work
+    # summary sections (when combined <= 550t) so family relations, prior prizes, and discovery details
+    # land in a single /open slice alongside exact birthplace/date/motivation.
+    if "nobelprize.org/prizes/" in (doc.url or "").lower() and "/facts/" in (doc.url or "").lower() and len(drafts) >= 2:
+        nb_merged: list[_DraftSlice] = []
+        ni = 0
+        while ni < len(drafts):
+            d0 = drafts[ni]
+            if d0.kind == "section" and d0.title.strip().lower() == "facts":
+                parts = [d0.content]
+                tok_sum = estimate_tokens(d0.content)
+                nj = ni + 1
+                while nj < len(drafts) and drafts[nj].kind == "section":
+                    nt = drafts[nj].title.strip().lower()
+                    if nt in ("life", "work") or (nj == ni + 1 and estimate_tokens(drafts[nj].content) <= 200 and "nobel prizes 20" not in nt and "select the category" not in drafts[nj].content.lower()):
+                        ntok = estimate_tokens(drafts[nj].content)
+                        if tok_sum + ntok <= 550:
+                            parts.append(f"## {drafts[nj].title}\n{drafts[nj].content}")
+                            tok_sum += ntok
+                            nj += 1
+                            continue
+                    break
+                if len(parts) > 1:
+                    nb_merged.append(
+                        _DraftSlice(
+                            kind="section",
+                            title=d0.title,
+                            content="\n\n".join(parts),
+                            trust_zone=d0.trust_zone,
+                            extra_warnings=d0.extra_warnings,
+                        )
+                    )
+                    ni = nj
+                    continue
+            nb_merged.append(d0)
+            ni += 1
+        drafts = nb_merged
 
     # On Wikipedia articles, attach the compact leading infobox table directly onto the opening
     # prose lead section so a single /open returns both prose context AND exact infobox facts
