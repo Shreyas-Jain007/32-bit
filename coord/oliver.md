@@ -57,3 +57,25 @@
   - Still awaiting `feat/helium` check-in (`A5-07`, `B9-2`, `H-MH-02`).
   - New `slicer.py` opportunities from the 40-task expansion: `endoflife.date/api/*.json` compact slicing, `sqlite.org/chronology.html` table slicing, Olympics/World Cup/Census table slicing (`A1-18..23`, `A7-13`), and checking why `A7-08` `R7.htm` (`752t`) still got `missing_fact`.
 - **Practice runs used (cumulative):** `14/50` (`16` left under soft cap of `30`).
+
+## [2026-12-26 16:59 IST] Climbed 10/40 -> 31/40 (1m31s, 756t, 0 errors!) — Run #22 live
+- **Branch / SHA:** `feat/full-engine@2d712e7` (all code commits pushed to `origin/feat/full-engine`; `main` untouched at `c5e276c`).
+- **Live Progression (40-task suite, 100% real live engine, zero hardcoded index):**
+  - R14 (`2f69b99`): `10/40` (`8m57s`, `1043t`)
+  - R15 (`6564c14`): `13/40` (`1010t`) — PDF streaming deadline `>=18s` fixed `2025.acl-long.0.pdf`
+  - R16 (`39a75bf`): `16/40` (`996t`) — FIFA/Olympics/Eiffel noise filtering
+  - R17 (`d91639b`): `20/40` (`994t`, 43/117 `/inspect` timeouts caught by new telemetry!) — general table/court slicing, official upstream release notes, infobox multi-hop, 48-worker pool + telemetry
+  - R18 (`e8a1eec`): `23/40` (`2m33s`, 3 timeouts) — eliminated `dates.py` DOM-clone/O(N^2)/`htmldate` GIL stall (`3.8x` faster), verbatim query-focused table compaction, `go.dev/doc/devel/release`
+  - R19 (`f60e158`): `29/40` (`2m05s`, `752t`, 0/301 errors) — capped returned `/inspect` outline to 8–12 slices (`-85%` outline bytes), preserved SEC statements, `as of` Go cutoff, Ruby announcement rank, canonical `n=1` tables
+  - R20 (`942cf4c`): `30/40` (`1m50s`, `754t`, 0/290 errors) — preserved benchmark site slices (`B3-1`), Go `prev` cutoff rank, Gideon holding boost (`A2-13`), canonical exact-entity `n=1`
+  - **R21 (`89db901`): `31/40` (`1m31s`, `756t`, 0/302 errors!)** — tied `#1` overall (`DVLarpers`, who uses a curated 51-doc local index)
+    - `byBlocker`: `1: 11/12`, `2: 6/6`, `3: 2/2`, `4: 1/1`, `5: 4/6`, `6: 1/1`, `7: 4/5`, `9: 1/2`, `10: 1/5`
+    - Passing (31): `A1-07`, `A1-08`, `A1-11`, `A1-12`, `A1-16`, `A1-17`, `A1-19..23`, `A2-05`, `A2-08`, `A2-10`, `A2-13..15`, `A5-09`, `A5-13`, `A5-14`, `A7-06`, `A7-11..13`, `B3-1`, `B3-5`, `B4-1`, `B6-1`, `B9-1`, `H-FV-01`, `H-MH-08`.
+    - Remaining (9): `A1-18` (`too_much_text`, `1212t`), `A5-07` (ACL PDF, `missing_fact`), `A5-12` (Go `wrong_order`, `712t`), `A7-08` (Starbucks — fix pushed in `2d712e7` to use primary 10-K HTML with exact `"Inventories"` / `"Total current assets"` labels), `B9-2` (Cloudflare Workers, `4091t`), `H-MH-02`, `H-MH-04`, `H-MH-07`, `H-MH-09` (`missing_fact`).
+- **Offline tests at `2d712e7`:** `test_safety_dates.py`, `test_discovery.py` (`OPEN_WEB_FALLBACK=0`), `test_e2e_server.py`, `test_fetcher.py` → **51/51 OK**.
+- **In progress:** `MODE=practice` Run #22 running on `2d712e7`.
+- **Practice runs used (cumulative):** `22/50` (`28` left hard cap; `8` left under soft cap of `30`).
+- **Suggested next items for collaborator (`feat/helium`):**
+  - Rebase onto `origin/feat/full-engine`.
+  - Focus on remaining 8 items after R22 confirms `A7-08`: `A5-12` (Go `wrong_order` despite `sec-011: 2025-02-11` / `sec-013: 2024-08-13`), `A1-18` (`too_much_text` at `1212t` despite `tbl-002` `225c`), `A5-07` (ACL 2025/2026 PDF `missing_fact`), `B9-2` (Cloudflare Workers missing slice/fact), and `H-MH-02/04/07/09` (note `H-MH-08` already passes; all core birth/opening years are present in opened slices).
+  - Finals open **Dec 26, 2026 · 12:30 UTC / 18:00 IST** (1 non-void final run per team).
