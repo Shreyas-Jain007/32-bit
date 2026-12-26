@@ -629,3 +629,132 @@ def extract_dates(
         is_outdated=is_outdated,
         warnings=warnings,
     )
+
+
+_PDF_META_DATE_RE = re.compile(
+    r"(?:D:)?((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])"
+)
+_MONTH_DAY_RANGE_RE = re.compile(
+    rf"\b(?P<m1>{_MONTH_NAMES_RE})\s+(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?\s*(?:[–—-]|to)\s*"
+    rf"(?:(?:{_MONTH_NAMES_RE})\s+)?\d{{1,2}}(?:st|nd|rd|th)?,?\s+(?P<y>(?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+_DAY_MONTH_RANGE_RE = re.compile(
+    rf"\b(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?\s*(?:(?P<m1>{_MONTH_NAMES_RE})\s*)?(?:[–—-]|to)\s*"
+    rf"\d{{1,2}}(?:st|nd|rd|th)?\s+(?P<m2>{_MONTH_NAMES_RE}),?\s+(?P<y>(?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+_MONTH_YEAR_RE = re.compile(
+    rf"\b(?P<m>{_MONTH_NAMES_RE})\s+(?P<y>(?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_pdf_meta_date(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    m = _PDF_META_DATE_RE.search(raw.strip())
+    if not m:
+        return None
+    return _valid_iso(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def extract_pdf_dates(
+    body_bytes: bytes,
+    url: str = "",
+    max_pages: int = 3,
+) -> DateInfo:
+    """Extract publication/conference date and metadata dates from a binary PDF."""
+    if not body_bytes:
+        return DateInfo()
+    try:
+        import pymupdf
+    except Exception:
+        return DateInfo()
+
+    meta_pub: str | None = None
+    meta_upd: str | None = None
+    front_text_parts: list[str] = []
+    try:
+        pdf = pymupdf.open(stream=body_bytes, filetype="pdf")
+    except Exception:
+        return DateInfo()
+    try:
+        if pdf.is_encrypted and not pdf.authenticate(""):
+            return DateInfo()
+        meta = pdf.metadata or {}
+        meta_pub = _parse_pdf_meta_date(meta.get("creationDate"))
+        meta_upd = _parse_pdf_meta_date(meta.get("modDate"))
+        for idx in range(min(len(pdf), max_pages)):
+            txt = pdf[idx].get_text("text") or ""
+            if txt.strip():
+                front_text_parts.append(txt)
+    finally:
+        pdf.close()
+
+    front_text = "\n".join(front_text_parts)
+    text_date: str | None = None
+    text_snippet = ""
+
+    # Prefer explicit front-matter conference/publication date ranges (e.g. "July 2–7, 2026").
+    for pat in (_MONTH_DAY_RANGE_RE, _DAY_MONTH_RANGE_RE):
+        m = pat.search(front_text)
+        if not m:
+            continue
+        gd = m.groupdict()
+        mon_name = (gd.get("m1") or gd.get("m2") or "").rstrip(".").lower()
+        mon = _MONTH_MAP.get(mon_name)
+        if mon:
+            iso = _valid_iso(int(gd["y"]), mon, int(gd["d1"]))
+            if iso:
+                text_date = iso
+                text_snippet = clip_text(" ".join(m.group(0).split()), MAX_SNIPPET_CHARS)
+                break
+
+    # Next try single explicit dates on pages 1-3.
+    if text_date is None and front_text:
+        for m in _ANY_EXPLICIT_DATE_RE.finditer(front_text):
+            iso = _normalize_iso_date(m.group(0))
+            if iso:
+                text_date = iso
+                start = max(0, m.start() - 40)
+                end = min(len(front_text), m.end() + 40)
+                text_snippet = clip_text(" ".join(front_text[start:end].split()), MAX_SNIPPET_CHARS)
+                break
+
+    # Finally fall back to "Month YYYY" in front matter (e.g. "July 2026").
+    if text_date is None and front_text:
+        m = _MONTH_YEAR_RE.search(front_text)
+        if m:
+            mon = _MONTH_MAP.get(m.group("m").rstrip(".").lower())
+            if mon:
+                iso = _valid_iso(int(m.group("y")), mon, 1)
+                if iso:
+                    text_date = iso
+                    text_snippet = clip_text(" ".join(m.group(0).split()), MAX_SNIPPET_CHARS)
+
+    published = text_date or meta_pub
+    updated = meta_upd if (meta_upd and (published is None or meta_upd > published)) else None
+    events: list[DateEvent] = []
+    if published:
+        events.append(
+            DateEvent(
+                date=published,
+                kind="published",
+                snippet=text_snippet or f"PDF published/created date: {published}",
+            )
+        )
+    if updated and updated != published:
+        events.append(
+            DateEvent(
+                date=updated,
+                kind="updated",
+                snippet=f"PDF metadata modified date: {updated}",
+            )
+        )
+
+    return DateInfo(
+        published=published,
+        updated=updated,
+        events=events,
+    )

@@ -334,20 +334,26 @@ def _run_inspect_pipeline(
     ).hexdigest()[:12] if account else "anon"
     cache_key = (url, acct_scope)
     doc = _doc_cache_get(cache_key)
+    is_pdf_url = (url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
+    fetch_timeout_s = 18.0 if is_pdf_url else SOFT_TIMEOUT_S
     if doc is None:
-        # Coalesce concurrent fetches for the same URL (e.g. 3 MB PDFs) and retry once on transient empty/partial PDF.
+        # Coalesce concurrent fetches for the same URL (e.g. 3 MB PDFs) and retry once on transient empty/partial PDF when budget remains.
         with _get_fetch_lock(cache_key):
             doc = _doc_cache_get(cache_key)
             if doc is None:
-                doc = fetcher.fetch_document(url, account=account, timeout_s=SOFT_TIMEOUT_S)
-                if (doc.status == 0 or (url.lower().endswith(".pdf") and (not doc.body_bytes or any(w.code == "partial" for w in doc.warnings)))):
-                    doc2 = fetcher.fetch_document(url, account=account, timeout_s=SOFT_TIMEOUT_S)
+                t_fetch0 = time.monotonic()
+                doc = fetcher.fetch_document(url, account=account, timeout_s=fetch_timeout_s)
+                fetch_elapsed = time.monotonic() - t_fetch0
+                if fetch_elapsed < 9.0 and (doc.status == 0 or (is_pdf_url and (not doc.body_bytes or any(w.code == "partial" for w in doc.warnings)))):
+                    retry_budget = max(4.0, fetch_timeout_s - fetch_elapsed)
+                    doc2 = fetcher.fetch_document(url, account=account, timeout_s=retry_budget)
                     if doc2.status == 200 and len(doc2.body_bytes) > len(doc.body_bytes):
                         doc = doc2
                 _doc_cache_put(cache_key, doc)
     safety_res: SafetyResult | None = None
     date_info: DateInfo | None = None
 
+    is_pdf = _is_binary_pdf(doc.content_type, doc.body_bytes)
     doc_url_low = (doc.url or "").lower()
     is_large_sec_filing = (
         "sec.gov/archives/edgar/data/" in doc_url_low
@@ -357,7 +363,9 @@ def _run_inspect_pipeline(
         ("wikipedia.org/" in doc_url_low or "law.cornell.edu/" in doc_url_low)
         and len(doc.html or "") > 100_000
     )
-    if doc.html and not is_large_sec_filing and not is_large_reference_html and not _is_binary_pdf(doc.content_type, doc.body_bytes) and not _is_pure_json(doc.content_type, doc.html):
+    if is_pdf and doc.body_bytes:
+        date_info = dates.extract_pdf_dates(doc.body_bytes, doc.url)
+    elif doc.html and not is_large_sec_filing and not is_large_reference_html and not _is_pure_json(doc.content_type, doc.html):
         safety_res = safety.analyze_and_clean(doc.html, doc.url)
         date_info = dates.extract_dates(_dates_input_html(doc.html, safety_res.cleaned_html), doc.url)
 
@@ -481,10 +489,12 @@ async def inspect(request: Request) -> JSONResponse:
             return _err("unsupported", "URL must be HTTP(S).")
 
         account = _to_contracts_account(req.account)
+        is_pdf_req = (req.url or "").lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
+        inspect_timeout_s = 19.5 if is_pdf_req else (SOFT_TIMEOUT_S + 2.0)
         try:
             outline, slices_by_id, warnings, _status = await asyncio.wait_for(
                 asyncio.to_thread(_run_inspect_pipeline, req.url, req.query, account),
-                timeout=SOFT_TIMEOUT_S + 2.0,
+                timeout=inspect_timeout_s,
             )
         except asyncio.TimeoutError:
             _debug_log({"ep": "/inspect", "status": 200, "err": "timeout", "url": req.url, "query": req.query[:120], "dt_ms": round((time.monotonic() - t0) * 1000), "inflight": inflight})

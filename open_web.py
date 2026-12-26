@@ -82,7 +82,7 @@ _CITATION_RE = re.compile(
 )
 
 _ACL_TRIGGER_RE = re.compile(
-    r"\b(acl|emnlp|naacl|eacl|coling|tacl)\b",
+    r"\b(acl|emnlp|naacl|eacl|coling|tacl|conll|wmt|semeval|aacl|ijcnlp|iwslt|lrec)\b",
     re.IGNORECASE,
 )
 _ACL_CONTEXT_RE = re.compile(
@@ -313,9 +313,16 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
         except ValueError:
             pass
 
-    target_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\b", query)}, reverse=True)
+    target_years = sorted({int(y) for y in re.findall(r"(?:\bFY\s*|\b)(20\d{2})\b", query, re.I)}, reverse=True)
+    # Also support 2-digit fiscal years like "FY23" -> 2023.
+    if not target_years:
+        for fy2 in re.findall(r"\bFY\s*(\d{2})\b", query, re.I):
+            yr = 2000 + int(fy2)
+            if 2000 <= yr <= 2035:
+                target_years.append(yr)
+        target_years = sorted(set(target_years), reverse=True)
     # Include year-1 for fiscal years ending in Jan/Feb (e.g. FY2019 ending Feb 2019).
-    if re.search(r"\bFY\s*(20\d{2})\b", query, re.I) and target_years:
+    if re.search(r"\bFY\s*(?:20)?\d{2}\b", query, re.I) and target_years:
         fy = target_years[0]
         if (fy - 1) not in target_years:
             target_years.append(fy - 1)
@@ -366,8 +373,9 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
 
         # Pull FilingSummary.xml to surface the tiny, authoritative XBRL statement HTML table first.
         wants_bs = bool(re.search(r"\b(balance\s+sheets?|financial\s+position|assets|inventories|plant\s+and\s+equipment|liabilities|equity)\b", query, re.I))
-        wants_ops = bool(re.search(r"\b(operations|income\s+statement|earnings|revenue|net\s+income)\b", query, re.I))
+        wants_ops = bool(re.search(r"\b(operations|income\s+statement|comprehensive\s+income|earnings|revenue|net\s+income|eps)\b", query, re.I))
         wants_cf = bool(re.search(r"\b(cash\s+flows?)\b", query, re.I))
+        wants_eq = bool(re.search(r"\b(stockholders'?\s+equity|shareholders'?\s+equity|statement\s+of\s+equity)\b", query, re.I))
         wants_paren = "parenthetical" in query.lower()
 
         if time.monotonic() < deadline - 1.2:
@@ -393,6 +401,8 @@ def _search_sec_edgar(query: str, deadline: float) -> list[dict[str, Any]]:
                         if wants_ops and ("statements of operations" in sl or "statements of income" in sl or "statements of earnings" in sl):
                             score += 10
                         if wants_cf and "cash flows" in sl:
+                            score += 10
+                        if wants_eq and ("stockholders' equity" in sl or "shareholders' equity" in sl or "changes in equity" in sl):
                             score += 10
                         if score > 0:
                             report_hits.append((score, sn, hf))
@@ -452,10 +462,74 @@ def _normalize_reporter_slug(raw_rep: str) -> str:
     return rep
 
 
+_EOL_ALL_SLUGS: list[str] | None = None
+_EOL_ALIASES: dict[str, str] = {
+    "node.js": "nodejs",
+    "postgres": "postgresql",
+    "golang": "go",
+    "k8s": "kubernetes",
+    ".net": "dotnet",
+    "spring boot": "spring-boot",
+    "ruby on rails": "rails",
+}
+_EOL_AMBIGUOUS_SLUGS = frozenset({"c", "r", "go", "io", "ex", "on", "in", "up", "to", "or", "is", "it", "at", "by", "as", "an", "no", "so", "do", "if", "be", "of", "me", "my", "we", "he", "us", "am", "id", "js", "py", "ui", "os", "ai", "ml", "db", "vm", "ci", "cd", "ip", "red", "one", "ace", "act", "box", "web", "app", "api", "net", "all", "pro", "dev", "run", "hub", "kit", "ops", "sec", "log", "map", "art", "tag", "key", "job", "env", "git", "ant", "awk", "sed", "zip", "tar", "vim", "nix", "kde", "gtk"})
+
 _EOL_TRIGGER_RE = re.compile(
     r"\b(django|python|nodejs|node\.js|ubuntu|postgresql|postgres|rails|laravel|php|go|golang|rust|ruby|sqlite|kubernetes|react)\b",
     re.IGNORECASE,
 )
+
+
+def _load_eol_slugs(deadline: float) -> list[str]:
+    global _EOL_ALL_SLUGS
+    with _CACHE_LOCK:
+        if _EOL_ALL_SLUGS is not None:
+            return _EOL_ALL_SLUGS
+    remaining = deadline - time.monotonic()
+    if remaining < 1.5:
+        return []
+    try:
+        with _make_client(min(4.0, remaining)) as client:
+            resp = client.get("https://endoflife.date/api/all.json")
+            if resp.status_code == 200:
+                arr = resp.json()
+                if isinstance(arr, list):
+                    cleaned = [str(s).strip().lower() for s in arr if isinstance(s, str) and s.strip()]
+                    with _CACHE_LOCK:
+                        _EOL_ALL_SLUGS = cleaned
+                    return cleaned
+    except Exception:
+        pass
+    return []
+
+
+def _match_eol_product(query: str, deadline: float) -> tuple[str, str] | None:
+    pm = _EOL_TRIGGER_RE.search(query)
+    if pm:
+        raw_prod = pm.group(1).lower()
+        return raw_prod, _EOL_ALIASES.get(raw_prod, raw_prod)
+    q_low = query.lower()
+    for alias, slug in _EOL_ALIASES.items():
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", q_low):
+            return alias, slug
+    slugs = _load_eol_slugs(deadline)
+    if not slugs:
+        return None
+    # Prefer longest matching product slug from endoflife.date's official 350+ product catalog.
+    q_words = set(re.findall(r"[a-z0-9][a-z0-9.-]*", q_low))
+    hits: list[str] = []
+    for s in slugs:
+        if s in _EOL_AMBIGUOUS_SLUGS or len(s) < 3:
+            continue
+        if "-" in s:
+            if s in q_low or s.replace("-", " ") in q_low:
+                hits.append(s)
+        elif s in q_words:
+            hits.append(s)
+    if not hits:
+        return None
+    best = max(hits, key=len)
+    return best, best
 _EOL_CONTEXT_RE = re.compile(
     r"\b(?:lts|long[- ]term\s+support|release\s+dates?|original\s+release|release\s+notes|eol|end[- ]of[- ]life|supported\s+version|"
     r"initial\s+(?:stable\s+)?(?:series|release)|stable\s+(?:series|release)|feature\s+series|minor\s+series)\b",
@@ -569,17 +643,486 @@ def _resolve_official_release_url(client: httpx.Client, slug: str, cyc: str, rda
     return found if found else (f"https://endoflife.date/{slug}", rdate_s)
 
 
+_MULTIHOP_CUE_RE = re.compile(
+    r"\b(?:"
+    r"named\s+(?:after|for)|namesake|who\s+gave\s+(?:his|her|their)\s+name|"
+    r"same\s+(?:engineer|architect|designer|founder|inventor|author|director|composer)|"
+    r"also\s+(?:designed|built|engineered|founded|created|invented|directed|wrote|composed)|"
+    r"alma\s+mater|studied\s+at|educated\s+at|graduated\s+from|attend(?:ed)?|"
+    r"birthplace\s+of|birth\s+year|birth\s+date|biography|where\s+was\s+.{2,40}\bborn|"
+    r"who\s+(?:founded|wrote|directed|invented|designed|composed|built|discovered|created)|"
+    r"designed\s+by|engineered\s+by|built\s+by|founded\s+by|created\s+by|invented\s+by|"
+    r"directed\s+by|written\s+by|composed\s+by|discovered\s+by|owned\s+by|"
+    r"(?:author|writer|director|founder|co-founder|creator|inventor|composer|architect|engineer|designer|discoverer|ceo|president|capital|mayor|governor|monarch|king|queen|emperor|headquarters|parent\s+company|subsidiary|predecessor|successor|winner|host|currency|official\s+language|largest\s+city|tallest\s+building|longest\s+river|highest\s+mountain|deepest\s+lake)\s+of|"
+    r"'s\s+(?:founder|author|director|creator|inventor|composer|architect|engineer|designer|ceo|president|capital|mayor|governor|spouse|wife|husband|father|mother|parent|child|son|daughter|alma\s+mater|headquarters|birthplace|river|namesake|successor|predecessor)|"
+    r"runs\s+through|flows\s+through|flows\s+into|tributary\s+of|headquartered\s+in|located\s+in|died\s+in|born\s+in|whose|"
+    r"(?:of|by|for|from|in)\s+the\s+(?:[a-z]+\s+){0,3}(?:of|by|for|from|in)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SINGLE_CAP_ENTITY_RE = re.compile(
+    r"\b(?:of|in|at|from|for|by|on|about|through)\s+([A-Z][a-zA-Z0-9'’-]{3,}(?:-[A-Z][a-zA-Z0-9'’-]+)*)\b"
+)
+_ANY_CAP_WORD_RE = re.compile(r"\b([A-Z][a-zA-Z0-9'’-]{3,}(?:-[A-Z][a-zA-Z0-9'’-]+)*)\b")
+_ENTITY_SKIP_SINGLE = frozenset(
+    {
+        "what", "where", "when", "which", "who", "whom", "whose", "why", "how",
+        "does", "did", "was", "were", "are", "have", "has", "had", "can", "could",
+        "will", "would", "should", "may", "might", "that", "this", "these", "those",
+        "some", "many", "most", "much", "also", "then", "than", "with", "from",
+        "into", "over", "under", "after", "before", "between", "through", "about",
+        "january", "february", "march", "april", "june", "july", "august",
+        "september", "october", "november", "december", "monday", "tuesday",
+        "wednesday", "thursday", "friday", "saturday", "sunday",
+        "form", "table", "section", "year", "years", "date", "dates", "list",
+        "main", "name", "born", "died", "find", "give", "tell", "show",
+        "capital", "city", "country", "river", "statue", "tower", "bridge", "university",
+        "founder", "author", "director", "creator", "inventor", "composer", "architect",
+        "engineer", "designer", "president", "chief", "executive", "company", "novel",
+        "film", "movie", "book", "award", "prize", "currency", "language", "longest",
+        "largest", "tallest", "highest", "deepest", "oldest", "famous", "official",
+    }
+)
+
+_WIKI_SKIP_NS_RE = re.compile(
+    r"^(?:File|Image|Category|Template|Help|Wikipedia|Portal|Special|Module|Talk|Draft|Media|Book|TimedText|User):",
+    re.IGNORECASE,
+)
+_WIKI_DATE_TITLE_RE = re.compile(
+    r"^(?:\d{1,4}(?:\s+(?:BC|AD|BCE|CE))?|(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:\s+\d{1,2})?|List\s+of\s+.+)$",
+    re.IGNORECASE,
+)
+_WIKI_GENERIC_TITLES = frozenset(
+    {
+        "united states", "france", "united kingdom", "england", "germany", "canada",
+        "australia", "europe", "north america", "south america", "asia", "africa",
+        "english language", "french language", "latin", "world war i", "world war ii",
+        "isbn", "doi",
+    }
+)
+_WIKI_LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")
+_REF_TAG_RE = re.compile(r"<ref[^>]*>.*?</ref>|<ref[^/>]*/>|<!--.*?-->", re.IGNORECASE | re.DOTALL)
+_INFOBOX_LINE_RE = re.compile(r"^\s*\|\s*([a-zA-Z0-9_ -]{2,35})\s*=\s*(.+)$")
+
+_RELATION_CLUSTERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("engineer", "engineered", "engineering"), ("engineer", "engineering", "designed", "designer", "built", "framework", "structure", "architect")),
+    (("architect", "architecture", "designed", "designer"), ("architect", "architecture", "designed", "designer", "built", "engineer", "construction")),
+    (("explorer", "expedition"), ("explorer", "expedition", "named after", "named for", "discovered", "chart", "fur trader")),
+    (("named", "namesake", "etymology"), ("named after", "named for", "namesake", "etymology", "honor", "honour", "commemorat")),
+    (("founder", "founded", "established", "establishment"), ("founder", "founded", "established", "created", "inception", "charter")),
+    (("born", "birth", "birthplace", "biography"), ("born", "birth", "birthplace", "date of birth", "place of birth", "biography")),
+    (("author", "writer", "wrote", "written"), ("author", "writer", "written", "wrote", "novel", "book", "published")),
+    (("director", "directed"), ("director", "directed", "film", "movie", "cinema")),
+    (("composer", "composed"), ("composer", "composed", "music", "opera", "symphony")),
+    (("inventor", "invented"), ("inventor", "invented", "patent", "invention")),
+    (("university", "college", "school", "alma", "mater", "studied", "educated", "graduated", "attend"), ("alma mater", "education", "university", "college", "graduated", "studied", "degree", "school", "attended")),
+    (("capital",), ("capital", "seat of government")),
+    (("spouse", "married", "wife", "husband"), ("spouse", "married", "wife", "husband", "partner")),
+    (("parent", "father", "mother", "son", "daughter", "child"), ("parent", "parents", "father", "mother", "children", "son", "daughter")),
+    (("statue", "monument", "pedestal"), ("statue", "monument", "pedestal", "framework", "sculpture", "liberty", "dedicated")),
+    (("tower", "bridge", "building", "landmark"), ("tower", "bridge", "building", "landmark", "structure", "engineered", "designed")),
+    (("dedicated", "dedication", "opened", "completed"), ("dedicated", "dedication", "opened", "completed", "inaugurat")),
+    (("river", "tributary", "flows"), ("river", "tributary", "mouth", "source", "watershed", "longest", "flows into", "empties into")),
+    (("ceo", "chief executive"), ("ceo", "chief executive", "key people", "president")),
+    (("headquarters", "headquartered", "hq"), ("headquarters", "hq location", "headquartered")),
+    (("currency",), ("currency",)),
+    (("language", "languages"), ("official language", "languages")),
+    (("parent company", "subsidiary", "owned by", "owner"), ("parent", "owner", "subsidiary", "subsidiaries", "acquired")),
+    (("successor", "predecessor", "replaced"), ("successor", "succeeded", "predecessor", "preceded")),
+    (("died", "death"), ("died", "death", "place of death", "death date")),
+    (("host", "venue", "held in"), ("host", "venue", "location", "held in")),
+    (("winner", "won", "champion", "award", "nobel", "prize"), ("winner", "won", "champion", "award", "awards", "nobel", "prize", "laureate")),
+)
+
+_GENERIC_TYPE_TITLES = frozenset(
+    {
+        "lattice tower", "tower", "structural engineering", "radio masts and towers",
+        "novel", "film", "movie", "river", "city", "country", "author", "engineer",
+        "statue", "bridge", "university", "college", "company", "software", "book",
+        "song", "album", "painter", "scientist", "politician", "actor", "actress",
+        "writer", "director", "composer", "inventor", "explorer", "architect",
+        "designer", "dystopian fiction", "political fiction", "civil engineer",
+        "structural engineer", "transmission tower",
+    }
+)
+
+
+def _is_multihop_query(query: str, entities: list[str]) -> bool:
+    if _MULTIHOP_CUE_RE.search(query):
+        return True
+    q_low = query.lower()
+    fact_cues = ("when", "year", "date", "born", "birth", "founded", "dedicated", "where", "who", "height", "length", "capital")
+    rel_cues = ("explorer", "engineer", "architect", "designer", "founder", "inventor", "author", "director", "composer", "river", "statue", "university")
+    return any(f in q_low for f in fact_cues) and sum(1 for r in rel_cues if r in q_low) >= 2
+
+
+def _strip_wiki_markup(text: str) -> str:
+    s = _WIKI_LINK_RE.sub(lambda m: (m.group(2) or m.group(1)).strip(), text)
+    s = re.sub(r"\{\{[^{}]*\}\}", " ", s)
+    s = re.sub(r"'{2,}", "", s)
+    s = _HTML_TAG_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
+def _extract_wikitext_links(wikitext: str, source_title: str) -> list[tuple[str, str, str, bool]]:
+    """Extract (target_title, display_text, context_snippet, in_infobox) from Wikipedia section-0 wikitext."""
+    if not wikitext:
+        return []
+    cleaned = _REF_TAG_RE.sub(" ", wikitext)
+    src_low = source_title.strip().lower()
+    best_by_target: dict[str, tuple[str, str, str, bool]] = {}
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line or "[[" not in line:
+            continue
+        im = _INFOBOX_LINE_RE.match(line)
+        if im:
+            in_infobox = True
+            key = im.group(1).strip().replace("_", " ")
+            ctx = f"{key}: {_strip_wiki_markup(im.group(2))}"[:260]
+            scan_text = im.group(2)
+        else:
+            in_infobox = False
+            scan_text = line
+            ctx = ""
+
+        for m in _WIKI_LINK_RE.finditer(scan_text):
+            target = " ".join(m.group(1).replace("_", " ").split()).strip()
+            display = " ".join((m.group(2) or target).split()).strip()
+            if not target or len(target) < 3 or len(target) > 90:
+                continue
+            t_low = target.lower()
+            if t_low == src_low:
+                continue
+            if _WIKI_SKIP_NS_RE.match(target):
+                continue
+            if "(disambiguation)" in t_low or _WIKI_DATE_TITLE_RE.match(target):
+                continue
+            if _SUBPAGE_NOISE_RE.search(target):
+                continue
+            if not in_infobox:
+                s_start = max(0, m.start() - 110)
+                s_end = min(len(scan_text), m.end() + 110)
+                pre = scan_text.rfind(". ", s_start, m.start())
+                if pre != -1:
+                    s_start = pre + 2
+                post = scan_text.find(". ", m.end(), s_end)
+                if post != -1:
+                    s_end = post + 1
+                link_ctx = _strip_wiki_markup(scan_text[s_start:s_end])[:260]
+            else:
+                link_ctx = ctx
+
+            prev = best_by_target.get(t_low)
+            if prev is None:
+                best_by_target[t_low] = (target, display, link_ctx, in_infobox)
+            elif in_infobox and not prev[3]:
+                merged_ctx = f"{link_ctx} | {prev[2]}"[:320] if prev[2] else link_ctx
+                best_by_target[t_low] = (target, display, merged_ctx, True)
+            elif not in_infobox and prev[3]:
+                if link_ctx and link_ctx not in prev[2]:
+                    merged_ctx = f"{prev[2]} | {link_ctx}"[:320]
+                    best_by_target[t_low] = (target, display, merged_ctx, True)
+            elif len(link_ctx) > len(prev[2]):
+                best_by_target[t_low] = (target, display, link_ctx, in_infobox)
+
+    return list(best_by_target.values())
+
+
+def _score_wiki_link(
+    target: str,
+    context: str,
+    in_infobox: bool,
+    query_toks: set[str],
+    uncovered_toks: set[str],
+    query_low: str,
+    source_title: str = "",
+) -> float:
+    t_low = target.lower()
+    c_low = context.lower()
+    score = 0.0
+
+    asks_geo = any(w in query_low for w in ("country", "nationality", "continent", "language", "where is", "located in"))
+    if t_low in _WIKI_GENERIC_TITLES and not asks_geo:
+        score -= 3.0
+
+    for tok in uncovered_toks:
+        if len(tok) < 3:
+            continue
+        if tok in t_low:
+            score += 3.5
+        elif tok in c_low:
+            score += 1.8
+
+    for tok in query_toks:
+        if len(tok) < 3 or tok in uncovered_toks:
+            continue
+        if tok in t_low:
+            score += 1.6
+        elif tok in c_low:
+            score += 0.5
+
+    if source_title:
+        src_low_s = source_title.lower().strip()
+        if any(p in t_low for p in ("adaptations of ", "characters in ", "political geography of ", "themes in ", "conservation-restoration of ")):
+            score -= 6.0
+        if src_low_s in t_low and any(sfx in t_low for sfx in (" film)", " tv ", " museum", " national monument", " station", " programme)", " series)")):
+            score -= 5.0
+        elif src_low_s not in t_low:
+            src_toks = {t for t in re.findall(r"[a-z]{5,}", src_low_s) if t not in {"river", "tower", "statue", "bridge", "university", "college", "national", "world", "american", "british", "french", "united", "states", "nineteen", "eighty"}}
+            t_words = set(re.findall(r"[a-z]{5,}", t_low))
+            if src_toks & t_words:
+                score += 3.5
+
+    rel_hit = False
+    infobox_key = c_low.split(":", 1)[0].strip() if (in_infobox and ":" in c_low) else ""
+    for q_terms, c_terms in _RELATION_CLUSTERS:
+        if any(qt in query_low for qt in q_terms):
+            if infobox_key and any(ct in infobox_key for ct in c_terms):
+                score += 6.5
+                rel_hit = True
+                break
+            if any(ct in c_low for ct in c_terms):
+                score += 3.0
+                rel_hit = True
+                break
+
+    if t_low in _GENERIC_TYPE_TITLES:
+        score -= 4.0
+
+    for role_word in ("explorer", "engineer", "architect", "inventor", "author", "composer", "director", "scientist", "university", "college", "river", "statue", "tower", "bridge"):
+        if role_word in query_low and role_word in t_low:
+            score += 2.2
+
+    if in_infobox and score > 0 and not rel_hit:
+        score += 0.8
+
+    return score
+
+
+def _wiki_fetch_pages(
+    client: httpx.Client,
+    titles: list[str],
+    want_wikitext: bool = True,
+) -> dict[str, dict[str, str]]:
+    """Batch-fetch canonical title, lead extract, and optional section-0 wikitext from Wikipedia API."""
+    clean_titles = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))[:14]
+    if not clean_titles:
+        return {}
+    params: dict[str, Any] = {
+        "action": "query",
+        "titles": "|".join(clean_titles),
+        "redirects": 1,
+        "prop": "extracts|revisions" if want_wikitext else "extracts",
+        "exintro": 1,
+        "explaintext": 1,
+        "exlimit": "max",
+        "format": "json",
+    }
+    if want_wikitext:
+        params["rvprop"] = "content"
+        params["rvslots"] = "main"
+        params["rvsection"] = 0
+    try:
+        resp = client.get("https://en.wikipedia.org/w/api.php", params=params)
+        if resp.status_code != 200:
+            return {}
+        data = resp.json().get("query") or {}
+    except Exception:
+        return {}
+
+    pages_out: dict[str, dict[str, str]] = {}
+    for page in (data.get("pages") or {}).values():
+        if not isinstance(page, dict) or page.get("missing") is not None:
+            continue
+        title = str(page.get("title") or "").strip()
+        if not title:
+            continue
+        extract = " ".join(str(page.get("extract") or "").split())[:1200]
+        wikitext = ""
+        if want_wikitext:
+            revs = page.get("revisions") or []
+            if revs and isinstance(revs[0], dict):
+                slots = revs[0].get("slots") or {}
+                main_slot = slots.get("main") if isinstance(slots, dict) else None
+                if isinstance(main_slot, dict):
+                    wikitext = str(main_slot.get("*") or "")
+                elif "*" in revs[0]:
+                    wikitext = str(revs[0].get("*") or "")
+        pages_out[title] = {"extract": extract, "wikitext": wikitext}
+    return pages_out
+
+
+def _wiki_uncovered_tokens(query_toks: set[str], text: str) -> set[str]:
+    low = text.lower()
+    return {t for t in query_toks if t not in low}
+
+
+def _traverse_wikipedia_multihop(
+    client: httpx.Client,
+    query: str,
+    seed_titles: list[str],
+    seed_data: dict[str, dict[str, str]],
+    query_toks: set[str],
+    deadline: float,
+) -> list[dict[str, Any]]:
+    """Best-first 2-hop traversal over Wikipedia section-0 / infobox hyperlinks."""
+    q_low = query.lower()
+    visited: dict[str, dict[str, Any]] = {}
+
+    for idx, title in enumerate(seed_titles[:3]):
+        pd = seed_data.get(title)
+        if not pd:
+            continue
+        ex = pd.get("extract", "")
+        if ex and _WIKI_DISAMBIG_EXTRACT_RE.search(ex[:320]) and not any(w in q_low for w in ("surname", "family name", "given name", "disambiguation")):
+            continue
+        visited[title] = {
+            "extract": ex,
+            "wikitext": pd.get("wikitext", ""),
+            "depth": 0,
+            "path": [title],
+            "hop_score": 4.0 - idx * 0.5,
+            "context": "",
+        }
+
+    if not visited:
+        return []
+
+    def _expand_from(frontier_titles: list[str], max_pick: int, want_wt: bool, min_score: float) -> list[str]:
+        if time.monotonic() >= deadline - 1.2:
+            return []
+        candidates: dict[str, tuple[float, list[str], str]] = {}
+        per_src_best: list[tuple[str, tuple[float, list[str], str]]] = []
+        for src in frontier_titles:
+            node = visited.get(src)
+            if not node or not node["wikitext"]:
+                continue
+            path_text = " ".join(visited[p]["extract"] + " " + p for p in node["path"] if p in visited)
+            uncovered = _wiki_uncovered_tokens(query_toks, path_text)
+            links = _extract_wikitext_links(node["wikitext"], src)
+            src_top: tuple[float, str, list[str], str] | None = None
+            for target, _display, ctx, in_infobox in links:
+                if target in visited or target.lower() in {k.lower() for k in visited}:
+                    continue
+                sc = _score_wiki_link(target, ctx, in_infobox, query_toks, uncovered, q_low, source_title=src)
+                if sc < min_score:
+                    continue
+                prev = candidates.get(target)
+                if prev is None or sc > prev[0]:
+                    candidates[target] = (sc, node["path"] + [target], ctx)
+                if src_top is None or sc > src_top[0]:
+                    src_top = (sc, target, node["path"] + [target], ctx)
+            if src_top is not None:
+                per_src_best.append((src_top[1], (src_top[0], src_top[2], src_top[3])))
+
+        if not candidates:
+            return []
+        picked: dict[str, tuple[float, list[str], str]] = {}
+        for t, meta in sorted(per_src_best, key=lambda kv: -kv[1][0]):
+            if t not in picked:
+                picked[t] = meta
+            if len(picked) >= max_pick:
+                break
+        for t, meta in sorted(candidates.items(), key=lambda kv: (-kv[1][0], kv[0])):
+            if len(picked) >= max_pick:
+                break
+            if t not in picked:
+                picked[t] = meta
+        ranked = sorted(picked.items(), key=lambda kv: (-kv[1][0], kv[0]))[:max_pick]
+        to_fetch = [t for t, _ in ranked]
+        fetched = _wiki_fetch_pages(client, to_fetch, want_wikitext=want_wt)
+        added: list[str] = []
+        meta_by_low = {t.lower(): meta for t, meta in ranked}
+        for canon_title, pd in fetched.items():
+            if canon_title in visited:
+                continue
+            ex = pd.get("extract", "")
+            if ex and _WIKI_DISAMBIG_EXTRACT_RE.search(ex[:320]):
+                continue
+            meta = meta_by_low.get(canon_title.lower())
+            if meta is None:
+                meta = next(iter(m for t, m in ranked if t not in visited), None)
+            if meta is None:
+                continue
+            hop_score, path, ctx = meta
+            clean_path = path[:-1] + [canon_title] if path else [canon_title]
+            visited[canon_title] = {
+                "extract": ex,
+                "wikitext": pd.get("wikitext", ""),
+                "depth": len(clean_path) - 1,
+                "path": clean_path,
+                "hop_score": hop_score,
+                "context": ctx,
+            }
+            added.append(canon_title)
+        return added
+
+    hop1 = _expand_from(list(visited.keys()), max_pick=6, want_wt=True, min_score=2.5)
+    if hop1 and time.monotonic() < deadline - 1.2:
+        _expand_from(hop1[:4], max_pick=4, want_wt=False, min_score=3.5)
+
+    seed_title_toks: set[str] = set()
+    for t, n in visited.items():
+        if n["depth"] == 0:
+            seed_title_toks.update(re.findall(r"[a-z]{3,}", t.lower()))
+    raw_scores: dict[str, float] = {}
+    for title, node in visited.items():
+        ex = node["extract"]
+        text_low = f"{title} {ex}".lower()
+        q_cov = sum(1 for t in query_toks if t in text_low)
+        novel_toks = query_toks if node["depth"] == 0 else (query_toks - seed_title_toks)
+        t_cov = sum(1 for t in novel_toks if t in title.lower())
+        base = node["hop_score"] + 1.0 * q_cov + 1.5 * t_cov + (1.0 if node["depth"] == 0 else 0.0)
+        raw_scores[title] = base
+
+    top_targets = sorted(
+        (t for t, n in visited.items() if n["depth"] > 0),
+        key=lambda t: -raw_scores[t],
+    )[:3]
+    chain_protected: set[str] = set()
+    for t in top_targets:
+        node = visited[t]
+        for anc in node["path"]:
+            if anc in visited:
+                chain_protected.add(anc)
+                raw_scores[anc] = max(raw_scores[anc], raw_scores[t] - 0.05)
+
+    ordered_titles = sorted(visited.keys(), key=lambda t: -raw_scores[t])
+    ordered: list[dict[str, Any]] = []
+    for title in ordered_titles[:10]:
+        node = visited[title]
+        ex = node["extract"]
+        path_str = " -> ".join(node["path"])
+        url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='():,._-')}"
+        if node["depth"] > 0:
+            ctx_clean = node["context"] if title in chain_protected else ""
+            snippet = f"Hop path: {path_str}. {ctx_clean} {ex}".strip()[:790]
+        else:
+            snippet = f"{ex}"[:790]
+        ordered.append(
+            {
+                "url": url,
+                "title": f"{title} - Wikipedia",
+                "snippet": snippet,
+                "date": None,
+            }
+        )
+    return ordered
+
+
 def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, Any]]:
-    pm = _EOL_TRIGGER_RE.search(query)
-    if not pm or not _EOL_CONTEXT_RE.search(query):
+    if not _EOL_CONTEXT_RE.search(query):
         return []
     remaining = deadline - time.monotonic()
     if remaining < 1.5:
         return []
-
-    raw_prod = pm.group(1).lower()
-    slug_map = {"node.js": "nodejs", "postgres": "postgresql", "golang": "go"}
-    slug = slug_map.get(raw_prod, raw_prod)
+    matched = _match_eol_product(query, deadline)
+    if not matched:
+        return []
+    raw_prod, slug = matched
 
     as_of = dt.datetime.now(dt.timezone.utc).date()
     am = _AS_OF_RE.search(query)
@@ -1021,6 +1564,15 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         val = am.group(1).strip()
         if any(ord(ch) > 127 for ch in val) and val not in entities:
             entities.insert(0, val)
+    # Fallback single-word & standalone capitalized proper nouns (e.g. "founder of Microsoft", "Tesla CEO alma mater").
+    for sm in _SINGLE_CAP_ENTITY_RE.finditer(query):
+        ent = sm.group(1).strip()
+        if ent.lower() not in _ENTITY_SKIP_SINGLE and ent not in entities and not any(ent in e for e in entities):
+            entities.append(ent)
+    for am in _ANY_CAP_WORD_RE.finditer(query):
+        ent = am.group(1).strip()
+        if ent.lower() not in _ENTITY_SKIP_SINGLE and ent not in entities and not any(ent in e for e in entities):
+            entities.append(ent)
     # Canonical Wikipedia lookup hints for structured Olympics medal table & FIFA World Cup tournament queries.
     olympics_m = re.search(r"\b((?:19|20)\d{2})\b.*\bolympics?\b", query, re.I)
     if olympics_m and re.search(r"\bmedals?\b", query, re.I):
@@ -1119,6 +1671,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         t_low = title.lower()
         if _SUBPAGE_NOISE_RE.search(title) and not any(w in q_low for w in ("endowment", "coin", "lampoon", "press")):
             continue
+        if t_low.startswith("list of ") and "list" not in q_toks:
+            continue
         if "university" in t_low and "university" not in q_toks and t_low != primary_ent:
             continue
         if asks_river and any(m in t_low for m in ("provincial park", "highway ", "general election", "list of ")):
@@ -1150,6 +1704,14 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             }
         )
 
+    # Multi-hop Wikipedia API hyperlink traversal: follow context-scored section-0 / infobox wikilinks up to 2 hops
+    # (skip for canonical single-table Olympics/FIFA/Census queries to keep n=1 precision & latency).
+    is_exact_census = bool(re.search(r"\b(?:19|20)\d{2}\b.*\bcensus\b", q_low))
+    q_match_toks = q_toks - _WIKI_FILLER
+    is_multihop = (
+        not (is_olympics_medals or is_wc_standings or is_exact_census)
+        and _is_multihop_query(query, entities)
+    )
     # Multi-hop entity resolution via infobox wikitext (rvsection=0) + lead relation patterns.
     person_name = ""
     hopped_title = ""
@@ -1270,6 +1832,43 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 except Exception:
                     pass
 
+    # General 2-hop Wikipedia API hyperlink traversal: runs when multi-hop query was not already
+    # resolved by the direct infobox/lead namesake resolver above.
+    if is_multihop and not hopped_title and out and time.monotonic() < deadline - 2.0:
+        seed_order = sorted(
+            out,
+            key=lambda it: (
+                0 if (primary_ent and it["title"].lower() == f"{primary_ent} - wikipedia") else 1,
+                -sum(1 for t in q_match_toks if t in (it["title"] + " " + it["snippet"]).lower()),
+            ),
+        )
+        mh_seed_titles = [
+            re.sub(r"\s*[-–|]\s*Wikipedia$", "", it["title"], flags=re.I).strip()
+            for it in seed_order[:3]
+        ]
+        mh_seed_titles = [t for t in mh_seed_titles if t]
+        if mh_seed_titles:
+            with _make_client(min(6.0, max(1.5, deadline - time.monotonic()))) as mh_client:
+                seed_data = _wiki_fetch_pages(mh_client, mh_seed_titles, want_wikitext=True)
+                hopped_results = _traverse_wikipedia_multihop(
+                    mh_client,
+                    query,
+                    mh_seed_titles,
+                    seed_data,
+                    q_match_toks,
+                    deadline,
+                )
+            if hopped_results:
+                seen_urls = {it["url"] for it in hopped_results}
+                merged = list(hopped_results)
+                for orig in seed_order:
+                    if orig["url"] not in seen_urls:
+                        merged.append(orig)
+                        seen_urls.add(orig["url"])
+                    if len(merged) >= 12:
+                        break
+                out = merged
+
     # If the exact primary entity article is present, move it directly to position 0 (unless a hop just resolved).
     if primary_ent and not hopped_title:
         out.sort(key=lambda it: 0 if it["title"].lower() == f"{primary_ent} - wikipedia" else 1)
@@ -1292,7 +1891,6 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             out = filtered
     # Return only the exact canonical page for structured Olympics/FIFA/Census single-table queries
     # so agents don't burn thousands of tokens inspecting neighboring years or overview articles.
-    is_exact_census = bool(re.search(r"\b(?:19|20)\d{2}\b.*\bcensus\b", q_low))
     if out and (is_olympics_medals or is_wc_standings or is_exact_census):
         if is_olympics_medals:
             canon = [it for it in out if "medal table" in it["title"].lower() and re.search(rf"\b{olympics_m.group(1)}\b", it["title"])]
@@ -1310,7 +1908,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                     return canon[:1]
     # For single-entity factual lookups (non-hop) where Wikipedia has an exact canonical article match,
     # return top 2 (primary + closest) instead of 10 distracting sub-articles / stations / lists.
-    if out and primary_ent and not wants_person_hop:
+    if out and primary_ent and not wants_person_hop and not is_multihop:
         exact_ent = [it for it in out if it["title"].lower() == f"{primary_ent} - wikipedia"]
         if exact_ent:
             return exact_ent[:1]

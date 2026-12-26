@@ -1500,7 +1500,23 @@ def find_results(
                 deadline=deadline,
             )
 
+    # When open-web Wikipedia multi-hop traversal returns verified "Hop path:" chains, preserve
+    # the chain order & bridge ancestors so BM25 doesn't drop bridge entities.
+    is_wiki_multihop = (not search_url) and any(
+        c.snippet.startswith("Hop path:") for c in candidates
+    )
+    mh_chain_titles: set[str] = set()
+    if is_wiki_multihop:
+        for c in candidates:
+            if c.snippet.startswith("Hop path:"):
+                path_part = c.snippet[len("Hop path:"):].split(".", 1)[0]
+                for seg in path_part.split("->"):
+                    st = seg.strip().lower()
+                    if st:
+                        mh_chain_titles.add(st)
+
     scored: list[tuple[float, float, str, str, SearchCandidate]] = []
+    n_cands = max(1, len(candidates))
     for i, cand in enumerate(candidates):
         fresh_adj, fresh_note = _freshness_adjustment(cand, max_age_days, ref_date)
         role_adj, role_notes = role_results[i]
@@ -1514,7 +1530,12 @@ def find_results(
         trust = trust_scores[i]
         spam_penalty = -0.18 if spam_flags[i] and trust < 0.35 else 0.0
         core_boost = 0.40 * core_ov if has_role else 0.0
-        composite = 0.28 * bm25[i] + 0.50 * trust + role_adj + fresh_adj + core_boost + spam_penalty
+        mh_boost = 0.0
+        if is_wiki_multihop:
+            clean_ct = re.sub(r"\s*[-–|]\s*wikipedia$", "", cand.title.strip(), flags=re.I).strip().lower()
+            if cand.snippet.startswith("Hop path:") or clean_ct in mh_chain_titles:
+                mh_boost = 0.35 + 0.12 * (1.0 - i / n_cands)
+        composite = 0.28 * bm25[i] + 0.50 * trust + role_adj + fresh_adj + core_boost + spam_penalty + mh_boost
 
         why_parts: list[str] = []
         why_parts.extend(trust_reasons[i])

@@ -1170,7 +1170,8 @@ def fetch_document(
 
     budget = max(2.0, float(timeout_s))
     deadline = time.monotonic() + budget
-    http_timeout = max(1.0, min(6.0, budget * 0.45))
+    is_pdf_url = url.lower().split("?", 1)[0].split("#", 1)[0].endswith(".pdf")
+    http_timeout = budget if is_pdf_url else max(1.0, min(6.0, budget * 0.45))
 
     doc = _fetch_httpx(url, account=account, timeout_s=http_timeout)
 

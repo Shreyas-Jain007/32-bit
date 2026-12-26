@@ -96,7 +96,9 @@ _NUMERIC_QUERY_RE = re.compile(
     r"standings|ranking|rankings|rank|medal|medals|gold|silver|bronze|"
     r"population|census|goals?|gf|ga|gd|points|pts|row|rows|column|columns|"
     r"change|compared|province|territory|state|country|total|balance|"
-    r"assets|inventories|inventory|goodwill|deferred|equity|liabilities)\b",
+    r"assets|inventories|inventory|goodwill|deferred|equity|liabilities|"
+    r"release|releases|chronology|series|eol|version|versions|"
+    r"revenue|income|debt|eps|cash|margin|area|gdp|inflation|score|percent)\b",
     re.IGNORECASE,
 )
 
@@ -1382,15 +1384,23 @@ def _extract_json_slices(
                     cols.append(ks)
         if not cols:
             return
+        # Compact endoflife.date lifecycle tables: drop noisy link column (often contains __LATEST__ placeholders).
+        is_lifecycle = "cycle" in cols and "releaseDate" in cols
+        if is_lifecycle and "link" in cols:
+            cols = [c for c in cols if c != "link"]
         grid = [cols]
         for row in rows:
-            grid.append(["" if row.get(c) is None else str(row.get(c)) for c in cols])
+            grid.append([
+                "" if (row.get(c) is None or (isinstance(row.get(c), str) and "__LATEST__" in row.get(c, "")))
+                else str(row.get(c))
+                for c in cols
+            ])
         md = _render_md_table(grid, has_header_row=True)
         if md:
             drafts.append(
                 _DraftSlice(
                     kind="table",
-                    title=clip_text(label, MAX_TITLE_CHARS),
+                    title=clip_text("Release Lifecycle" if is_lifecycle else label, MAX_TITLE_CHARS),
                     content=md,
                     trust_zone="official",
                 )
@@ -1831,7 +1841,7 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             and sl.slice_id in ("sec-001", "sec-002", "sec-003", "sec-004")
             and sl.tokens >= 60
             and base_title not in ("overview", "contents", "on this page")
-            and any(k in q_unique for k in ("founded", "year", "born", "birth", "dedication", "dedicated", "namesake", "longest", "history", "biography", "explorer", "designed", "designer", "original", "architect"))
+            and any(k in q_unique for k in ("founded", "year", "born", "birth", "died", "death", "dedication", "dedicated", "namesake", "longest", "largest", "tallest", "highest", "deepest", "history", "biography", "explorer", "designed", "designer", "original", "architect", "capital", "currency", "population", "headquarters", "creator", "created", "author", "director", "inventor", "founder", "ceo"))
         ):
             score += 4.5
             if re.search(r"\b(?:born|founded|dedicated|established|designed\s+by|named\s+(?:after|for))\b", full_text, re.I) and re.search(r"\b(?:1[5-9]\d{2}|20\d{2})\b", full_text):
@@ -1848,10 +1858,16 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             tl = sl.title.strip().lower()
             if tl in ("pricing", "workers", "account plan limits", "plan limits", "workers plans"):
                 score += 4.5
-        # On security architecture docs, surface the core isolation/sandboxing section over generic intros.
-        if sl.title.strip().lower() in ("isolation", "sandboxing", "isolate security"):
+        # On security architecture docs, surface both isolation/sandboxing and V8 patch-gap/SLA sections.
+        tl_low = sl.title.strip().lower()
+        if tl_low in ("isolation", "sandboxing", "isolate security"):
             if re.search(r"\b(isolates?|sandbox|memory\s+outside)\b", full_text, re.I):
                 score += 6.0
+        if ("patch gap" in tl_low or "v8 bugs" in tl_low or "patch sla" in tl_low) and (
+            any(k in q_unique for k in ("security", "v8", "patch", "sla", "gap", "zero", "cve", "vulnerabilit", "vulnerability", "isolation", "sandbox"))
+            or re.search(r"\bpatch\s+gap\b|\bunder\s+\d+\s+hours\b", full_text, re.I)
+        ):
+            score += 6.0
         if sl.title.strip().lower() == "case metadata":
             # Prefer substantive judicial opinion passages over the citation header when query states a proposition.
             if len(q_unique) >= 6:
@@ -2009,6 +2025,27 @@ def slice_document(
                 except json.JSONDecodeError:
                     slice_warnings.append(WarningItem("partial", "Invalid JSON body could not be parsed."))
             drafts.extend(_extract_json_slices(payloads))
+            if dates is None and payloads:
+                found_dates: list[str] = []
+                def _scan_json_dates(obj: Any, depth: int = 0) -> None:
+                    if depth > 4:
+                        return
+                    if isinstance(obj, dict):
+                        for dk in ("latestReleaseDate", "releaseDate", "decision_date", "date"):
+                            dv = obj.get(dk)
+                            if isinstance(dv, str) and re.fullmatch(r"(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])", dv.strip()):
+                                found_dates.append(dv.strip())
+                        for v in obj.values():
+                            if isinstance(v, (dict, list)):
+                                _scan_json_dates(v, depth + 1)
+                    elif isinstance(obj, list):
+                        for el in obj[:50]:
+                            _scan_json_dates(el, depth + 1)
+                for p in payloads:
+                    _scan_json_dates(p)
+                if found_dates:
+                    best_jd = max(found_dates)
+                    dates = DateInfo(published=best_jd, updated=best_jd)
         elif stripped_body:
             # Fast-path giant SEC EDGAR 10-K/10-Q HTML filings by isolating only matching statement tables.
             is_large_sec = (
