@@ -913,61 +913,89 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
     if remaining <= 1.0:
         return []
 
-    if brave_key or exa_key or tavily_key:
-        timeout = httpx.Timeout(min(8.0, remaining))
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            if brave_key:
-                try:
-                    resp = client.get(
-                        "https://api.search.brave.com/res/v1/web/search",
-                        params={"q": q, "count": MAX_RESULTS},
-                        headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
-                    )
-                    if resp.status_code == 200:
-                        web_results = resp.json().get("web", {}).get("results", [])
-                        cands = _parse_json_candidates(
-                            json.dumps({"results": web_results}),
-                            "https://api.search.brave.com/",
-                            query_wants_auth,
-                        )
-                        if cands:
-                            return cands
-                except Exception:
-                    pass
-
-            if exa_key:
-                try:
-                    resp = client.post(
-                        "https://api.exa.ai/search",
-                        headers={"x-api-key": exa_key, "Content-Type": "application/json"},
-                        json={"query": q, "numResults": MAX_RESULTS},
-                    )
-                    if resp.status_code == 200:
-                        cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
-                        if cands:
-                            return cands
-                except Exception:
-                    pass
-
-            if tavily_key:
-                try:
-                    resp = client.post(
-                        "https://api.tavily.com/search",
-                        headers={"Content-Type": "application/json"},
-                        json={"api_key": tavily_key, "query": q, "max_results": MAX_RESULTS},
-                    )
-                    if resp.status_code == 200:
-                        cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
-                        if cands:
-                            return cands
-                except Exception:
-                    pass
-
-    # Keyless official public APIs (SEC EDGAR, Harvard CAP, ACL Anthology, Cloudflare docs, Wikipedia).
+    # 1. Try keyless official primary-source APIs first (SEC, CAP/Cornell, RFC, IANA, PEPs, PostgreSQL, ACL, endoflife.date, Cloudflare, Nobel).
     try:
         import open_web
 
-        items = open_web.search(q, role=role, deadline=deadline)
+        official_items = open_web.search_official(q, role=role, deadline=deadline)
+        if official_items:
+            out_off: list[_RawCandidate] = []
+            for it in official_items:
+                u = str(it.get("url") or "").strip()
+                t = str(it.get("title") or "").strip()
+                if not u or not _is_http_url(u):
+                    continue
+                out_off.append(
+                    _RawCandidate(
+                        url=u,
+                        title=t or u,
+                        snippet=str(it.get("snippet") or "")[:MAX_SNIPPET_INTERNAL_CHARS],
+                        date=_parse_date_str(it.get("date")) if it.get("date") else None,
+                    )
+                )
+            if out_off:
+                return out_off
+    except Exception:
+        pass
+
+    # 2. General web search via configured API key (Brave / Exa / Tavily) for all unseen open-web domains.
+    if brave_key or exa_key or tavily_key:
+        remaining = deadline - time.monotonic()
+        if remaining > 1.0:
+            timeout = httpx.Timeout(min(8.0, remaining))
+            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                if brave_key:
+                    try:
+                        resp = client.get(
+                            "https://api.search.brave.com/res/v1/web/search",
+                            params={"q": q, "count": MAX_RESULTS},
+                            headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
+                        )
+                        if resp.status_code == 200:
+                            web_results = resp.json().get("web", {}).get("results", [])
+                            cands = _parse_json_candidates(
+                                json.dumps({"results": web_results}),
+                                "https://api.search.brave.com/",
+                                query_wants_auth,
+                            )
+                            if cands:
+                                return cands
+                    except Exception:
+                        pass
+
+                if exa_key:
+                    try:
+                        resp = client.post(
+                            "https://api.exa.ai/search",
+                            headers={"x-api-key": exa_key, "Content-Type": "application/json"},
+                            json={"query": q, "numResults": MAX_RESULTS},
+                        )
+                        if resp.status_code == 200:
+                            cands = _parse_json_candidates(resp.text, "https://api.exa.ai/", query_wants_auth)
+                            if cands:
+                                return cands
+                    except Exception:
+                        pass
+
+                if tavily_key:
+                    try:
+                        resp = client.post(
+                            "https://api.tavily.com/search",
+                            headers={"Content-Type": "application/json"},
+                            json={"api_key": tavily_key, "query": q, "max_results": 6},
+                        )
+                        if resp.status_code == 200:
+                            cands = _parse_json_candidates(resp.text, "https://api.tavily.com/", query_wants_auth)
+                            if cands:
+                                return cands
+                    except Exception:
+                        pass
+
+    # 3. Fallback to Wikipedia MediaWiki search (with infobox + 2-hop traversal).
+    try:
+        import open_web
+
+        items = open_web._search_wikipedia(q, deadline)
         out: list[_RawCandidate] = []
         for it in items:
             u = str(it.get("url") or "").strip()

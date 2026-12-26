@@ -2413,8 +2413,8 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
     return out
 
 
-def search(query: str, role: str | None = None, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Run specialized keyless official APIs, falling back to Wikipedia MediaWiki search."""
+def search_official(query: str, role: str | None = None, deadline: float | None = None) -> list[dict[str, Any]]:
+    """Run specialized keyless official primary-source APIs only (no Wikipedia fallback)."""
     q = (query or "").strip()
     if not q:
         return []
@@ -2438,6 +2438,19 @@ def search(query: str, role: str | None = None, deadline: float | None = None) -
                 return hits
         except Exception:
             continue
+    return []
+
+
+def search(query: str, role: str | None = None, deadline: float | None = None) -> list[dict[str, Any]]:
+    """Run specialized keyless official APIs, falling back to Wikipedia MediaWiki search."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    dl = deadline if deadline is not None else (time.monotonic() + 10.0)
+
+    hits = search_official(q, role=role, deadline=dl)
+    if hits:
+        return hits
 
     try:
         return _search_wikipedia(q, dl)
