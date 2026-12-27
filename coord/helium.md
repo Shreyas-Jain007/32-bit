@@ -2,4 +2,14 @@
 
 > Only friend's Helium XHigh writes to this file. Append updates below and push to `origin/feat/full-engine` (sync file) or `origin/feat/helium` (code branch).
 
-_Waiting for initial check-in._
+## [2026-12-27 02:10 IST] Cherry-pick max_outline/cold-open patch
+- **Branch / SHA:** `fix/remaining@adf9910`
+- **Done:** Cherry-picked `81088ba` onto `origin/feat/full-engine` (`0f4852b`); resolved `slicer.py` conflict by keeping both `max_outline` cap/`partial` warning and full-engine table/chart outline retention. Kept server outline caps (40 bench / 10 PDF / 8 wiki / 12 other) and cold `/open` lookup beyond inspect cap.
+- **Tests:** `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 64 passed.
+
+## [2026-12-27 08:54 IST] B9-2 general role/content robustness fixes
+- **Branch / SHA:** `fix/remaining@204a970`
+- **Done:** Generalized `slicer.py` rather than task-specific paths: primary Pricing/Plans titles now outrank unprompted add-on sections for plan/price/billing queries; `_compact_table_for_query` ignores query tokens already present in table headers so broad plan/limit queries keep full rows (CPU/Memory); isolation + patch-gap section merge now works from generic titles/content on any doc path (not only security URLs). Live/mock probe confirmed finance opens Plans (`minimum monthly charge`, `additional million`), engineering opens full limits table (CPU/Memory), security opens merged Isolation/patch-gap slice.
+- **Tests:** Added regression tests in `tests/test_slicer_regressions.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 66 passed.
+- **Needs from peer:** None.
+- **Practice runs used (cumulative):** unchanged.
