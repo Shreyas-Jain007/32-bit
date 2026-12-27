@@ -2095,11 +2095,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         score += _ZONE_PRIORITY.get(sl.trust_zone, 0.0)
         scores.append(score)
 
-    # Blend normalized Porter-stemmed SQLite FTS5 BM25 scores (0..4.0) for morphological recall
-    # ("dedication"<->"dedicated", "isolation"<->"isolates", "encrypted"<->"encryption").
-    fts_norm = _fts5_bm25_scores(slices, q_unique)
-    for i in range(len(scores)):
-        scores[i] += 4.0 * fts_norm[i]
+    # Porter-stemmed SQLite FTS5 BM25 blend was reverted after R47 regressed A2-08/A2-16/A2-17/A5-12 (-4).
+    # Keep helper available for future tuned/evaluated use without overriding calibrated exact-token ranks.
+    _ = _fts5_bm25_scores
 
     return scores
 
@@ -2949,26 +2947,7 @@ def slice_document_full(
     max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
-        # SimHash near-duplicate dedup while selecting the compact outline (full pool stays in all_slices_by_id).
-        head: list[SliceItem] = []
-        seen_hashes: list[tuple[str, int]] = []
-        for cand in ranked_slices:
-            if len(head) >= max_out:
-                break
-            if cand.tokens >= 30:
-                sh = _simhash64(cand.content)
-                if any(k == cand.kind and (sh ^ prev).bit_count() <= 3 for k, prev in seen_hashes):
-                    continue
-                seen_hashes.append((cand.kind, sh))
-            head.append(cand)
-        if len(head) < min(max_out, total_slices):
-            picked = {s.slice_id for s in head}
-            for cand in ranked_slices:
-                if len(head) >= max_out:
-                    break
-                if cand.slice_id not in picked:
-                    head.append(cand)
-                    picked.add(cand.slice_id)
+        head = ranked_slices[:max_out]
         if not is_wiki_doc:
             present_ids = {s.slice_id for s in head}
             for need_kind in ("table", "chart"):
