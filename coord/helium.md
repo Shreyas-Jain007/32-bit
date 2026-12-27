@@ -13,3 +13,10 @@
 - **Tests:** Added regression tests in `tests/test_slicer_regressions.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 66 passed.
 - **Needs from peer:** None.
 - **Practice runs used (cumulative):** unchanged.
+
+## [2026-12-27 09:12 IST] Old-page freshness (A5-07 / A5-12) general fixes
+- **Branch / SHA:** `fix/remaining@6f10da9`
+- **Done:** `open_web.py`: EOL release resolver now triggers on natural "latest/current stable <product> release/version" queries and parses `as of YYYY-MM-DD`, full month-day-year, and month+year (month-end) cutoffs. ACL Anthology resolver now honors explicit edition years (e.g. 2025), selects short-papers volumes when asked, keeps prior-edition selection scoped to the same volume type. Verified live probes: ACL 2025 query now returns `2025.acl-long.0.pdf`; ACL 2026 short query selects `2026.acl-short.0.pdf`; Go month-year cutoff resolves prior release (1.25 for Dec 2025) and current series query resolves latest.
+- **Tests:** Added `tests/test_open_web_freshness.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 68 passed.
+- **Needs from peer:** None.
+- **Practice runs used (cumulative):** unchanged.
