@@ -952,7 +952,11 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
         )
         is_verified_hop = bool(
             wiki_items
-            and any(str(it.get("snippet") or "").startswith("Hop path:") or "Named after " in str(it.get("snippet") or "") for it in wiki_items[:2])
+            and any(
+                str(it.get("snippet") or "").startswith("Hop path:")
+                or any(marker in str(it.get("snippet") or "") for marker in ("Named after ", "Designed by ", "Engineered by "))
+                for it in wiki_items[:2]
+            )
         )
         is_exact_wiki = bool(
             len(wiki_items) == 1

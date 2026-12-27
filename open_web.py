@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote
@@ -111,6 +112,11 @@ _WIKI_FILLER = frozenset(
         "located", "entirely", "namesake", "year", "history", "date", "birth", "founded",
         "gave", "his", "her", "its", "their", "name", "named", "after",
     }
+)
+_WIKI_TYPE_NOUNS = (
+    "pyramid", "bridge", "tower", "statue", "river", "museum", "observatory", "telescope",
+    "university", "college", "building", "palace", "cathedral", "castle", "library",
+    "monument", "mountain", "lake", "island", "park", "company", "institution",
 )
 
 
@@ -1587,11 +1593,80 @@ def _search_cloudflare_docs(query: str, role: str | None, deadline: float) -> li
     return list(by_url.values())[:20]
 
 
-def _build_wiki_queries(query: str) -> list[str]:
+def _fold_diacritics(text: str) -> str:
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", text or "")
+        if not unicodedata.combining(ch)
+    )
+    return " ".join(re.findall(r"[a-z0-9]+", folded.lower()))
+
+
+def _wiki_entity_variants(raw: str) -> list[str]:
+    """Normalize a query-named Wikipedia entity (possessive acronyms/endings)."""
+    base = (raw or "").strip(" .,;:")
+    if not base:
+        return []
+    lead_poss = re.match(r"^([A-Z][A-Za-z0-9&.-]{1,10})['’]s\s+(.+)$", base)
+    if lead_poss and lead_poss.group(1).isupper():
+        base = lead_poss.group(2).strip()
+    base = re.sub(r"['’]s$", "", base).strip(" .,;:")
+    return [base] if base else []
+
+
+def _build_wiki_queries(query: str, entities: list[str] | None = None) -> list[str]:
     q = " ".join(query.split()).strip()
     variants: list[str] = []
 
-    # Distilled Unicode-safe content terms + quoted proper-noun phrase FIRST.
+    # Targeted relation/type queries first: "glass entrance pyramid at the Louvre" -> "Louvre pyramid";
+    # "longest river located entirely within X" -> "longest river in X".
+    ent_list = [e for e in (entities or []) if e]
+    sup_m = re.search(
+        r"\b(longest|largest|highest|tallest|deepest|oldest|shortest|smallest|biggest)\s+([a-z][a-z-]*)\b",
+        q,
+        re.I,
+    )
+    sup_place = ""
+    if sup_m:
+        tail = q[sup_m.end():]
+        for ent in ent_list:
+            pos = q.lower().find(ent.lower())
+            if pos >= sup_m.start():
+                sup_place = ent
+                break
+        if not sup_place:
+            pm = re.search(r"\b(?:within|in|of|on)\s+((?:[A-Z][\w'’-]+\s*){1,4})", tail)
+            if pm:
+                sup_place = pm.group(1).strip()
+        if sup_place:
+            variants.append(f"{sup_m.group(1).lower()} {sup_m.group(2).lower()} in {sup_place}")
+    if q:
+        noun_hits = [
+            (m.start(), m.group(1).lower())
+            for m in re.finditer(
+                r"\b(" + "|".join(re.escape(n) for n in _WIKI_TYPE_NOUNS) + r")s?\b",
+                q,
+                re.I,
+            )
+        ]
+        pair_variants: list[tuple[int, str]] = []
+        if noun_hits:
+            for ent in ent_list[:3]:
+                if any(n in ent.lower() for n in _WIKI_TYPE_NOUNS):
+                    continue
+                ent_pos = q.lower().find(ent.lower())
+                nearest = min(
+                    noun_hits,
+                    key=lambda p: abs(p[0] - ent_pos) if ent_pos >= 0 else p[0],
+                )
+                if sup_m and sup_place and ent == sup_place and nearest[1] == sup_m.group(2).lower():
+                    continue
+                dist = abs(nearest[0] - ent_pos) if ent_pos >= 0 else nearest[0]
+                pair_variants.append((dist, f"{ent} {nearest[1]}"))
+        for _, pv in sorted(pair_variants, key=lambda x: x[0])[:2]:
+            if pv not in variants:
+                variants.append(pv)
+
+    # Distilled Unicode-safe content terms + quoted proper-noun phrase.
     m = _PROPER_LOC_RE.search(q)
     distilled = [
         t for t in _WIKI_WORD_RE.findall(q)
@@ -1607,8 +1682,12 @@ def _build_wiki_queries(query: str) -> list[str]:
         noun_toks = {t.lower() for t in phrase_noun.split()}
         head = [t for t in distilled if t.lower() not in noun_toks][:4]
         if head:
-            variants.append(f"{' '.join(head)} \"{phrase_full}\"")
-            variants.append(f"{' '.join(head)} \"{phrase_noun}\"")
+            v1 = f"{' '.join(head)} \"{phrase_full}\""
+            v2 = f"{' '.join(head)} \"{phrase_noun}\""
+            if v1 not in variants:
+                variants.append(v1)
+            if v2 not in variants:
+                variants.append(v2)
 
     if distilled:
         short_q = " ".join(distilled[:5])
@@ -1618,7 +1697,7 @@ def _build_wiki_queries(query: str) -> list[str]:
         variants.append(q)
     if q not in variants:
         variants.append(q)
-    return variants[:3]
+    return variants[:5]
 
 
 def _extract_person_from_wikitext_or_lead(
@@ -1635,9 +1714,9 @@ def _extract_person_from_wikitext_or_lead(
     elif any(k in q_low for k in ("engineer",)):
         keys = ("engineer", "chief_engineer", "designer", "named_for", "namesake")
     elif any(k in q_low for k in ("named for", "named after", "namesake", "gave his name", "gave her name")):
-        keys = ("names", "namesake", "named_for", "named_after", "named")
+        keys = ("etymology", "namesake", "named_for", "named_after", "names", "named")
     else:
-        keys = ("names", "namesake", "named_for", "named_after", "architect", "designer", "engineer", "founder", "discoverer")
+        keys = ("etymology", "names", "namesake", "named_for", "named_after", "architect", "designer", "engineer", "founder", "discoverer")
 
     if wikitext:
         for k in keys:
@@ -1645,13 +1724,26 @@ def _extract_person_from_wikitext_or_lead(
             if not im:
                 continue
             val = im.group(1)
+            cands: list[str] = []
             for lm in _INFOBOX_WIKILINK_RE.finditer(val):
                 cand = lm.group(1).strip()
                 if not cand or ":" in cand or cand.lower() in q_low:
                     continue
                 if any(bad in cand.lower() for bad in ("list of", "history of", "file:", "image:", "category:", "template:", "university", "museum", "company", "inc.")):
                     continue
-                return cand
+                cands.append(cand)
+            if not cands:
+                continue
+
+            def _person_likeness(cand: str) -> tuple[int, int, int]:
+                base = re.sub(r"\s*\([^)]*\)\s*", " ", cand).strip()
+                words = base.split()
+                caps = sum(1 for w in words if w[:1].isupper())
+                return (1 if len(words) >= 2 and caps >= 2 else 0, 1 if "(" in cand else 0, len(words))
+
+            best = max(cands, key=_person_likeness)
+            if _person_likeness(best)[0] or len(cands) == 1:
+                return best
 
     # Fallback: lead-sentence relation patterns on extended extract (scan entire clause tail so adjectives like
     # "Nobel Prize-winning Indian-American astrophysicist" are skipped cleanly).
@@ -1679,20 +1771,38 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
 
     by_title: dict[str, str] = {}
     q_low = query.lower().strip()
-    entities = list(dict.fromkeys(m.group(1).strip() for m in _CAP_ENTITY_RE.finditer(query)))
+    q_fold = _fold_diacritics(query)
+    raw_entities = [m.group(1).strip() for m in _CAP_ENTITY_RE.finditer(query)]
     for am in _ACCENT_ENTITY_RE.finditer(query):
         val = am.group(1).strip()
-        if any(ord(ch) > 127 for ch in val) and val not in entities:
-            entities.insert(0, val)
+        if any(ord(ch) > 127 for ch in val):
+            raw_entities.append(val)
     # Fallback single-word & standalone capitalized proper nouns (e.g. "founder of Microsoft", "Tesla CEO alma mater").
     for sm in _SINGLE_CAP_ENTITY_RE.finditer(query):
         ent = sm.group(1).strip()
-        if ent.lower() not in _ENTITY_SKIP_SINGLE and ent not in entities and not any(ent in e for e in entities):
-            entities.append(ent)
+        if ent.lower() not in _ENTITY_SKIP_SINGLE:
+            raw_entities.append(ent)
     for am in _ANY_CAP_WORD_RE.finditer(query):
         ent = am.group(1).strip()
-        if ent.lower() not in _ENTITY_SKIP_SINGLE and ent not in entities and not any(ent in e for e in entities):
+        if ent.lower() not in _ENTITY_SKIP_SINGLE:
+            raw_entities.append(ent)
+    # Preserve textual order (main question subject first), normalize possessives/acronyms, drop subset duplicates.
+    raw_entities.sort(key=lambda e: query.lower().find(e.lower()) if e.lower() in query.lower() else 10**6)
+    entities: list[str] = []
+    seen_entity_folds: set[str] = set()
+    for raw in raw_entities:
+        for ent in _wiki_entity_variants(raw):
+            ef = _fold_diacritics(ent)
+            if not ef or ef in seen_entity_folds:
+                continue
+            if any(
+                ef == _fold_diacritics(prev) or f" {ef} " in f" {_fold_diacritics(prev)} "
+                for prev in entities
+            ):
+                continue
             entities.append(ent)
+            seen_entity_folds.add(ef)
+            break
     # Canonical Wikipedia lookup hints for structured Olympics medal table & FIFA World Cup tournament queries.
     olympics_m = re.search(r"\b((?:19|20)\d{2})\b.*\bolympics?\b", query, re.I)
     if olympics_m and re.search(r"\bmedals?\b", query, re.I):
@@ -1709,8 +1819,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     wants_person_hop = bool(_PERSON_HOP_RE.search(q_low))
 
     with _make_client(min(6.0, remaining)) as client:
-        # Step 1: exact canonical entity lookup via opensearch.
-        for ent in entities[:2]:
+        # Step 1: exact canonical entity lookup via opensearch (including secondary query-mentioned entities).
+        for ent in entities[:4]:
             if time.monotonic() >= deadline - 1.5:
                 break
             try:
@@ -1729,7 +1839,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                 continue
 
         # Step 2: full-text search with distilled Unicode-safe phrases.
-        for sq in _build_wiki_queries(query):
+        for sq in _build_wiki_queries(query, entities):
             if time.monotonic() >= deadline - 1.2:
                 break
             try:
@@ -1787,6 +1897,7 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     primary_ent = entities[0].lower() if entities else ""
+    primary_ent_fold = _fold_diacritics(primary_ent)
     q_toks = set(m.group(0).lower() for m in _WIKI_WORD_RE.finditer(q_low) if len(m.group(0)) >= 3)
     asks_river = "river" in q_toks
     asks_top_superlative = bool(re.search(r"\b(?:longest|largest|highest|tallest|deepest|oldest)\b", q_low)) and not bool(re.search(r"\b(?:second|third|fourth)\b", q_low))
@@ -1814,7 +1925,8 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             continue
         url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='():,._-')}"
         snippet = raw_snip
-        if (primary_ent and t_low == primary_ent) or (len(t_low) >= 4 and q_low.startswith(t_low)):
+        t_fold = _fold_diacritics(t_low)
+        if (primary_ent and t_fold == primary_ent_fold) or (len(t_low) >= 4 and q_fold.startswith(t_fold)):
             snippet = f"{title}. {title}. {title}. {snippet}"
         if re.search(r"\b(?:is|was)\s+the\s+(?:longest|largest|highest|oldest|tallest|deepest|smallest|first|only)\b", snippet[:300], re.I):
             snippet = f"{snippet} {title} {title}"
@@ -1840,13 +1952,32 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
     hopped_title = ""
     if wants_person_hop and out and time.monotonic() < deadline - 1.5:
         q_match_toks = q_toks - _WIKI_FILLER
-        hop_order = sorted(
-            out,
-            key=lambda it: (
-                0 if (primary_ent and it["title"].lower() == f"{primary_ent} - wikipedia") else 1,
-                -sum(1 for t in q_match_toks if t in (it["title"] + " " + it["snippet"]).lower()),
-            ),
+        # Type nouns outside named entities identify descriptive subjects ("longest river in X", "glass pyramid at Y").
+        q_outside_entities = q_low
+        for ent in sorted(entities, key=len, reverse=True):
+            for form in (ent.lower(), _fold_diacritics(ent)):
+                if form:
+                    q_outside_entities = re.sub(re.escape(form) + r"(?:['’]s)?", " ", q_outside_entities, flags=re.I)
+        target_nouns = [
+            n for n in _WIKI_TYPE_NOUNS
+            if re.search(rf"\b{re.escape(n)}s?\b", q_outside_entities)
+        ]
+        superlatives = re.findall(
+            r"\b(?:longest|largest|highest|tallest|deepest|oldest|shortest|smallest|biggest)\b",
+            q_low,
         )
+
+        def _hop_seed_key(it: dict[str, Any]) -> tuple[int, int, int]:
+            clean_title = re.sub(r"\s*[-–|]\s*Wikipedia$", "", it["title"], flags=re.I).strip()
+            tl = clean_title.lower()
+            text_low = (it["title"] + " " + it["snippet"]).lower()
+            noun_hits = sum(1 for n in target_nouns if re.search(rf"\b{re.escape(n)}s?\b", tl))
+            sup_hit = 1 if (superlatives and noun_hits and any(sw in text_low for sw in superlatives)) else 0
+            exact_primary = 1 if (primary_ent and _fold_diacritics(clean_title) == primary_ent_fold) else 0
+            coverage = sum(1 for t in q_match_toks if t in text_low)
+            return (-(2 * noun_hits + sup_hit), -exact_primary, -coverage)
+
+        hop_order = sorted(out, key=_hop_seed_key)
         # Prefer a landmark/river/observatory/bridge/museum article as seed over unrelated biographies/books.
         seed_candidates = [
             it for it in hop_order
@@ -1941,14 +2072,23 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
                                         break
                                 purl = f"https://en.wikipedia.org/wiki/{quote(ptitle.replace(' ', '_'), safe='():,._-')}"
                                 hopped_title = ptitle
+                                if re.search(r"\bnamed\s+(?:after|for)\b|\bnamesake\b", q_low):
+                                    rel_phrase = f"Named after {ptitle}."
+                                elif re.search(r"\b(?:architect|designed|designer)\b", q_low):
+                                    rel_phrase = f"Designed by {ptitle}."
+                                elif re.search(r"\b(?:engineer|engineered)\b", q_low):
+                                    rel_phrase = f"Engineered by {ptitle}."
+                                else:
+                                    rel_phrase = f"{ptitle}."
                                 # Remove duplicate if already lower in out, then prepend resolved biography at #0.
                                 out = [it for it in out if it["url"] != purl]
+                                q_prefix = query.strip().rstrip(".")
                                 out.insert(
                                     0,
                                     {
                                         "url": purl,
                                         "title": f"{ptitle} - Wikipedia",
-                                        "snippet": f"{query.strip()}. {query.strip()}. Named after {ptitle}. {pex}"[:1100],
+                                        "snippet": f"{q_prefix}. {rel_phrase} {pex}"[:1100],
                                         "date": None,
                                     },
                                 )
@@ -2001,9 +2141,19 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
         hn_base = re.sub(r"\s*\([^)]*\)\s*", " ", hn_low).strip()
         hn_toks = [t for t in _WIKI_WORD_RE.findall(hn_base) if len(t) >= 3 and t not in _WIKI_FILLER]
         ent_toks = [t for t in _WIKI_WORD_RE.findall(primary_ent) if len(t) >= 3 and t not in _WIKI_FILLER][:2] if primary_ent else []
+
+        def _matches_query_entity(it: dict[str, Any]) -> bool:
+            clean_t = re.sub(r"\s*[-–|]\s*Wikipedia$", "", it["title"], flags=re.I).strip()
+            tf = _fold_diacritics(clean_t)
+            return any(
+                ef and (tf == ef or tf.startswith(ef + " "))
+                for ef in (_fold_diacritics(e) for e in entities)
+            )
+
         filtered = [
             it for it in out
             if it["title"].lower() == f"{hn_low} - wikipedia"
+            or _matches_query_entity(it)
             or (ent_toks and all(t in it["title"].lower() for t in ent_toks))
             or hn_low in it["title"].lower()
             or (hn_toks and all(t in it["title"].lower() for t in hn_toks))
