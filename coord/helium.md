@@ -20,3 +20,10 @@
 - **Tests:** Added `tests/test_open_web_freshness.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 68 passed.
 - **Needs from peer:** None.
 - **Practice runs used (cumulative):** unchanged.
+
+## [2026-12-27 09:24 IST] Merge `origin/feat/helium` + wiki infobox/hop ranking changes
+- **Branch / SHA:** `fix/remaining@dcc44c6`
+- **Done:** Expanded Wikipedia lead-infobox merge detection to established/founded/founder/formed/formation/completed/dissolved/sculptor and dropped the duplicate standalone infobox after it is merged into the lead. Split multi-hop ranking boost between verified `Hop path:` targets and seed/bridge titles in `discovery.py`. Merged `origin/feat/helium` into `fix/remaining`, resolving conflicts in favor of the full-engine table/chart-retention superset; `HANDOFF.local.md` preserved verbatim.
+- **Tests:** `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 69 passed.
+- **Needs from peer:** None. Relation-aware person extraction/agency traversal for multi-hop remains pending.
+- **Practice runs used (cumulative):** unchanged.
