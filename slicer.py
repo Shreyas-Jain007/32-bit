@@ -2720,7 +2720,9 @@ def slice_document_full(
         for di, dr in enumerate(drafts[:10]):
             if dr.kind == "table" and infobox_idx < 0:
                 if estimate_tokens(dr.content) <= 500 and re.search(
-                    r"\b(?:born|died|launch|launched|opened|opening|dedicated|namesake|named\s+(?:after|for)|names|award|awards|architect|designer|engineer|length|parent\s+organization|nationality|known\s+for)\b",
+                    r"\b(?:born|died|launch|launched|opened|opening|dedicated|established|founded|founder|formed|formation|"
+                    r"completed|dissolved|sculptor|namesake|named\s+(?:after|for)|names|award|awards|architect|designer|"
+                    r"engineer|length|parent\s+organization|nationality|known\s+for)\b",
                     dr.content,
                     re.I,
                 ):
@@ -2750,6 +2752,9 @@ def slice_document_full(
                     trust_zone=drafts[lead_idx].trust_zone,
                     extra_warnings=drafts[lead_idx].extra_warnings,
                 )
+                # The compact infobox now lives verbatim inside the lead; drop the duplicate standalone
+                # table so factual entity queries return prose + infobox in a single top slice.
+                del drafts[infobox_idx]
 
     # Emit temporal summary table when >= 2 events exist; only promote it to outline[0]
     # when substantive lifecycle events (amend/suspend/repeal/effective/deadline) are present

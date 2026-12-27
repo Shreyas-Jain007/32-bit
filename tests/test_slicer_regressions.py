@@ -209,6 +209,32 @@ def test_plan_pricing_section_outranks_addon_and_limits_table_keeps_query_dimens
         assert "| Memory | 128 MB | 128 MB |" in top.content
 
 
+def test_wikipedia_infobox_merges_established_founding_date_onto_lead() -> None:
+    html = """<!doctype html><html><head><title>Example University</title></head><body><main>
+      <table>
+        <tr><th colspan="2">Example University</th></tr>
+        <tr><th>Type</th><td>Private research university</td></tr>
+        <tr><th>Established</th><td>September 8, 1701</td></tr>
+        <tr><th>Founder</th><td>Example Founder</td></tr>
+        <tr><th>Location</th><td>Example City</td></tr>
+      </table>
+      <p>Example University is a private research university in Example City. It is one of the oldest institutions in the region and was founded by charter in the colonial era, growing into a major center for teaching and research across many disciplines. Its library system, academic departments, and residential houses support students and faculty across the arts and sciences.</p>
+      <section><h2>History</h2><p>Early history of the university curriculum and campus growth over several centuries.</p></section>
+    </main></body></html>"""
+    doc = FetchedDoc(
+        url="https://en.wikipedia.org/wiki/Example_University",
+        status=200,
+        content_type="text/html",
+        body_bytes=html.encode("utf-8"),
+        html=html,
+    )
+    outline, slices_by_id, _ = slice_document(doc, "When was the university established?", max_outline=8)
+    top = slices_by_id[outline[0]["slice_id"]]
+    assert "September 8, 1701" in top.content
+    assert "Example Founder" in top.content
+    assert "private research university in Example City" in top.content
+
+
 def test_security_isolation_and_patch_gap_merge_on_any_doc_path() -> None:
     html = """<!doctype html><html><head><title>Runtime Architecture</title></head><body><main>
       <h1>Runtime architecture</h1>

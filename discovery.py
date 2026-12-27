@@ -1628,8 +1628,11 @@ def find_results(
         mh_boost = 0.0
         if is_wiki_multihop:
             clean_ct = re.sub(r"\s*[-–|]\s*wikipedia$", "", cand.title.strip(), flags=re.I).strip().lower()
-            if cand.snippet.startswith("Hop path:") or clean_ct in mh_chain_titles:
-                mh_boost = 0.35 + 0.12 * (1.0 - i / n_cands)
+            if cand.snippet.startswith("Hop path:"):
+                # Traversal targets carry a verified hop answer; keep them ahead of bridge/seed pages.
+                mh_boost = 0.52 + 0.14 * (1.0 - i / n_cands)
+            elif clean_ct in mh_chain_titles:
+                mh_boost = 0.16 + 0.06 * (1.0 - i / n_cands)
         composite = 0.28 * bm25[i] + 0.50 * trust + role_adj + fresh_adj + core_boost + spam_penalty + mh_boost
 
         why_parts: list[str] = []
