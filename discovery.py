@@ -200,7 +200,7 @@ _ROLE_CLUSTERS: dict[str, dict[str, tuple[str, ...]]] = {
 
 # Trust / anti-SEO signals (B6-1)
 _OFFICIAL_PATH_RE = re.compile(
-    r"(?:^|/)(?:docs|documentation|reference|legal|opinions?|rfc|changelog|security|spec|specs|manual|standards?)(?:/|$)",
+    r"(?:^|/)(?:docs|documentation|reference|legal|opinions?|rfc|changelog|security|spec|specs|manual|standards?|pricing)(?:/|$)",
     re.IGNORECASE,
 )
 _RESEARCH_PATH_RE = re.compile(
@@ -986,9 +986,9 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
             # Enrich open-web search query with role intent so finance/engineering/security each retrieve
             # official pricing, limits/quotas, or security/isolation docs instead of generic review aggregators.
             _ROLE_SEARCH_HINTS = {
-                "finance": "official pricing cost billing",
+                "finance": "official pricing cost free tier",
                 "engineering": "official documentation limits quotas architecture",
-                "security": "official security model isolation compliance",
+                "security": "official security model isolation encryption KMS",
                 "legal": "official terms policy legal compliance",
                 "compliance": "official compliance certifications security policy",
                 "ops": "official SLA limits reliability documentation",

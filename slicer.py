@@ -1892,11 +1892,31 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
                 score += 4.5
                 if re.search(r"\b(?:minimum\s+charge|included\s+per\s+month|additional\s+million)\b", full_text, re.I):
                     score += 6.0
-        # On security architecture docs, surface both isolation/sandboxing and V8 patch-gap/SLA sections.
+        # On security architecture docs, surface isolation/sandboxing, execution environments (gVisor/microVM),
+        # and V8 patch-gap/SLA sections ahead of unrelated IAM or AI-agent subsections.
         tl_low = sl.title.strip().lower()
         if tl_low in ("isolation", "sandboxing", "isolate security"):
             if re.search(r"\b(isolates?|sandbox|memory\s+outside)\b", full_text, re.I):
                 score += 6.0
+        if ("execution environment" in tl_low or "sandbox" in tl_low) and re.search(
+            r"\b(gvisor|microvm|sandbox|kernel|isolat)\b", full_text, re.I
+        ):
+            score += 10.0
+        if ("ai agents" in tl_low or "mcp server" in tl_low) and not any(
+            k in q_unique for k in ("ai", "agent", "agents", "mcp")
+        ):
+            score -= 8.0
+        if base_title in ("required roles", "iam roles", "permissions") and not any(
+            k in q_unique for k in ("role", "roles", "iam", "permission", "permissions")
+        ):
+            score -= 12.0
+        if (
+            "| --- |" in sl.content
+            and re.search(r"\bv?cpu\b", full_text, re.I)
+            and re.search(r"\b(?:memory|gib|mb)\b", full_text, re.I)
+            and any(k in q_unique for k in ("review", "limits", "cpu", "memory", "engineering", "quota", "quotas", "production"))
+        ):
+            score += 10.0
         if ("patch gap" in tl_low or "v8 bugs" in tl_low or "patch sla" in tl_low) and (
             any(k in q_unique for k in ("security", "v8", "patch", "sla", "gap", "zero", "cve", "vulnerabilit", "vulnerability", "isolation", "sandbox", "workers", "paid", "plan"))
             or re.search(r"\bpatch\s+gap\b|\bunder\s+\d+\s+hours\b", full_text, re.I)
@@ -2588,25 +2608,32 @@ def slice_document_full(
             comb_pr = estimate_tokens(drafts[inst_i].content) + estimate_tokens(drafts[req_i].content)
             if comb_pr <= 650:
                 merged_tbl = f"### {drafts[inst_i].title}\n{drafts[inst_i].content}\n\n### {drafts[req_i].title}\n{drafts[req_i].content}"
-                ft_sents: list[str] = []
+                ft_sents_q: list[str] = []
+                ft_sents_g: list[str] = []
                 seen_ft: set[str] = set()
                 cur_ft_tok = estimate_tokens(merged_tbl)
                 for other in drafts:
                     if other is drafts[inst_i] or other is drafts[req_i]:
                         continue
                     if "free tier" in other.title.lower() or "free tier" in other.content.lower():
+                        src_lbl = f" ({other.title})" if other.title else ""
                         for seg in re.split(r"(?<=[.!?])\s+|\n+", other.content):
                             sc = " ".join(seg.split())
                             if len(sc) < 18 or len(sc) > 220:
                                 continue
-                            if re.search(r"(?:free\s+tier|first\s+[\d,.]+\s*(?:million|k|m)?\s*(?:requests|vcpu|gib|gb-?s)|always\s+free|\b180,000\b|\b360,000\b|\b2\s+million\b|\b400,000\b)", sc, re.I):
+                            is_quant = bool(re.search(r"\b\d[\d,.]*\s*(?:million|k|m|gib|gb-?s|vcpu|requests?)\b", sc, re.I) and re.search(r"\bfree\b|\b180,000\b|\b360,000\b|\b400,000\b", sc, re.I))
+                            if is_quant or re.search(r"(?:free\s+tier\s*\(|free\s+tier\s+provides)", sc, re.I):
                                 sk = sc.lower()[:50]
                                 if sk not in seen_ft and sc not in merged_tbl:
-                                    st = estimate_tokens(sc)
-                                    if cur_ft_tok + st <= 820 and len(ft_sents) < 4:
-                                        seen_ft.add(sk)
-                                        ft_sents.append(sc)
-                                        cur_ft_tok += st
+                                    seen_ft.add(sk)
+                                    tagged = f"{sc}{src_lbl}" if is_quant and src_lbl and "services (" in other.title.lower() else sc
+                                    (ft_sents_q if is_quant else ft_sents_g).append(tagged)
+                ft_sents: list[str] = []
+                for sc in ft_sents_q + ft_sents_g:
+                    st = estimate_tokens(sc)
+                    if cur_ft_tok + st <= 880 and len(ft_sents) < 6:
+                        ft_sents.append(sc)
+                        cur_ft_tok += st
                 if ft_sents:
                     merged_tbl += "\n\n### Free tier\n" + "\n".join(ft_sents)
                 drafts[inst_i] = _DraftSlice(
@@ -2630,22 +2657,22 @@ def slice_document_full(
                     continue
                 for seg in re.split(r"(?<=[.!?])\s+|\n+", other.content):
                     sc = " ".join(seg.split())
-                    if len(sc) < 25 or len(sc) > 220:
+                    if len(sc) < 25 or len(sc) > 420:
                         continue
                     if re.search(
-                        r"(?:monthly\s+(?:compute|request)\s+price\s+is\s+\$0\.\d+|active\s+vcpu\s+price\s+is\s+\$|provisioned\s+concurrency\s+price\s+is\s+\$|ephemeral\s+storage\s+is\s+available|free\s+tier\s+provides\s+[\d,]+)",
+                        r"(?:monthly\s+(?:compute|request)\s+price\s+is\s+\$0\.\d+|active\s+vcpu\s+price\s+is\s+\$|provisioned\s+concurrency\s+price\s+is\s+\$|ephemeral\s+storage\s+is\s+available|free\s+tier\s+provides\s+[\d,]+|[\d,.]+\s*(?:million|m)\s+free\s+tier\s+requests)",
                         sc,
                         re.I,
                     ):
                         # Trim worked-example prefix if present so only the verbatim rate clause (preserving decimal prices!) is appended.
-                        m_rate = re.search(r"((?:The\s+)?(?:monthly\s+(?:compute|request)|active\s+vCPU|Provisioned\s+Concurrency)\s+price\s+is\s+\$[\d.,]+(?:(?:\s*(?:per|for|and)\s+[^.\n]+)+)?|\d+\s+MB\s+of\s+ephemeral\s+storage[^.\n]+)", sc, re.I)
+                        m_rate = re.search(r"((?:The\s+)?(?:monthly\s+(?:compute|request)|active\s+vCPU|Provisioned\s+Concurrency)\s+price\s+is\s+\$[\d.,]+(?:(?:\s*(?:per|for|and)\s+[^.\n]+)+)?|\d+\s+MB\s+of\s+ephemeral\s+storage[^.\n]+|[\d,.]+\s*(?:million|m)\s+free\s+tier\s+requests)", sc, re.I)
                         snip = m_rate.group(1).strip().rstrip(".,;") if m_rate else sc
                         if len(snip) < 20 or snip.endswith("$0"):
                             snip = sc
                         sk = snip.lower()[:48]
                         if sk not in seen_r and snip not in drafts[p1_idx].content:
                             st = estimate_tokens(snip)
-                            if rtok + st <= 820:
+                            if rtok + st <= 900:
                                 seen_r.add(sk)
                                 rate_sents.append(snip)
                                 rtok += st
@@ -2658,6 +2685,34 @@ def slice_document_full(
                     trust_zone=d_p1.trust_zone,
                     extra_warnings=d_p1.extra_warnings,
                 )
+
+    # 5. On plan-limits tables listing CPU time and Memory, attach a compact verbatim default-CPU sentence
+    #    from the page if present so both default and configurable max CPU time appear in one /open.
+    if "/limits" in url_low_all and len(drafts) >= 2:
+        for li, ld in enumerate(drafts):
+            if (
+                not ld.explicit_id
+                and "| --- |" in ld.content
+                and "cpu time" in ld.content.lower()
+                and "memory" in ld.content.lower()
+                and "default to" not in ld.content.lower()
+                and estimate_tokens(ld.content) <= 500
+            ):
+                for other in drafts:
+                    if other is ld or other.kind != "section":
+                        continue
+                    m_def = re.search(r"[^.\n]*\bdefault to \d+\s+(?:seconds?|ms|minutes?)\s+of\s+CPU\s+time[^.\n]*\.", other.content, re.I)
+                    if m_def:
+                        note = " ".join(m_def.group(0).split())
+                        if estimate_tokens(note) <= 60:
+                            drafts[li] = _DraftSlice(
+                                kind=ld.kind,
+                                title=ld.title,
+                                content=ld.content + "\n\n" + note,
+                                trust_zone=ld.trust_zone,
+                                extra_warnings=ld.extra_warnings,
+                            )
+                        break
 
     # On Wikipedia articles, attach the compact leading infobox table directly onto the opening
     # prose lead section so a single /open returns both prose context AND exact infobox facts
