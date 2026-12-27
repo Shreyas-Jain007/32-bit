@@ -2871,31 +2871,6 @@ def slice_document_full(
                         )
                     )
                     continue
-            # Guard giant uncompacted non-SEC/non-pricing reference tables (e.g. AWS region/endpoint matrices >1200t)
-            # so a single lookup table never dumps 18+ KB into agent context.
-            if (
-                sl.kind == "table"
-                and sl.tokens > 1200
-                and "sec.gov/archives/edgar/" not in (doc.url or "").lower()
-                and "/pricing" not in (doc.url or "").lower()
-            ):
-                lines = sl.content.splitlines()
-                if len(lines) > 22 and any(ln.strip().startswith("| ---") for ln in lines[:4]):
-                    capped = "\n".join(lines[:20]) + f"\n\n*[Truncated: {len(lines) - 2} table rows total]*"
-                    q_hash = hashlib.sha1(capped.encode("utf-8")).hexdigest()[:6]
-                    compacted_top.append(
-                        SliceItem(
-                            slice_id=f"{sl.slice_id}~{q_hash}"[:MAX_SLICE_ID_CHARS],
-                            kind=sl.kind,
-                            title=sl.title,
-                            content=capped,
-                            tokens=estimate_tokens(capped),
-                            date=sl.date,
-                            trust_zone=sl.trust_zone,
-                            warnings=sl.warnings,
-                        )
-                    )
-                    continue
             compacted_top.append(sl)
         ranked_slices = compacted_top
 
