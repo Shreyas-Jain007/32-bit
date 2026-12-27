@@ -178,8 +178,10 @@ def _match_sec_company(query: str, tickers: list[tuple[str, str, int, str]]) -> 
             # Prefer exact normalized word set, penalizing overly generic single-token hits.
             score = 6.0 + len(n_toks) * 1.5
         elif ticker and len(ticker) >= 2 and re.search(rf"\b{re.escape(ticker)}\b", q_low):
-            if f"({ticker})" in q_low or f" {ticker.upper()} " in f" {query} ":
-                score = 5.0
+            # Match an uppercase ticker symbol even when possessive/punctuated (e.g. "ACME's FY2023 ...").
+            ticker_cs = re.search(rf"(?<![A-Za-z0-9]){re.escape(ticker.upper())}(?:['’]s)?(?![A-Za-z0-9])", query)
+            if f"({ticker})" in q_low or ticker_cs:
+                score = 5.5
         if score <= 0.0:
             continue
         # Slightly prefer shorter exact canonical company names on ties.
