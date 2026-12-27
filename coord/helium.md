@@ -65,3 +65,9 @@
 - **Failing (11):** `A5-07` (missing_fact, 1347t), `A7-14` (missing_fact, 1030t), `B9-2` (missing_fact, 4697t), `B9-5` (missing_fact, 1341t), `B9-6` (missing_fact, 5656t), `H-MH-02` (same_results, 5504t), `H-MH-04` (missing_fact, 4938t), `H-MH-07` (missing_fact, 7975t), `H-MH-08` (missing_fact, 4341t), `H-MH-10` (same_results, 3857t), `H-MH-11` (wrong_source, 3677t).
 - **Notes:** blocker 9 (role-based B9-5/6) and blocker 10 (multi-hop H-MH-02/04/07/08/10/11) remain the weak areas; H-MH tasks now fail with `same_results`/`missing_fact` under live grading (top-URL budget/`/inspect` coverage) despite offline fact presence. A5-07 PDF and A7-14 still missing facts.
 - **Practice runs used (cumulative):** 1 this session (5 remaining per user count; total quota unchanged at team level).
+
+## [2026-12-27 11:40 IST] Tightened result set for superlative relation queries (H-MH-02)
+- **Branch / SHA:** `fix/remaining@0c4ae1a`
+- **Done:** `open_web.py` `_search_wikipedia` now, for person-hop queries containing a superlative relation (e.g., "longest river within X"), keeps only the hopped person, exact query entities, and pages whose snippet matches the superlative relation phrase (e.g., "the longest river within X"). Live `_search_wikipedia` probe for the H-MH-02 query now returns exactly: Simon Fraser (explorer), Harvard University, British Columbia, Fraser River (noise pages Harvard University Band, Mark L. Winston, Peace River, Columbia River dropped).
+- **Tests:** `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 79 passed.
+- **Practice runs used (cumulative):** unchanged (no new practice run).
