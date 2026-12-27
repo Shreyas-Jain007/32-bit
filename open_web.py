@@ -2488,7 +2488,9 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
         return []
     scored.sort(key=lambda x: (-x[0], x[1]))
     # Keep only the top decisive laureate when it clearly leads #2 (saves ~2-3k tokens on multi-hop runs).
-    limit = 1 if (len(scored) >= 2 and scored[0][0] >= scored[1][0] + 1.5) else 2
+    # Allow up to 3 when the query explicitly asks for three laureates.
+    wants_three = bool(re.search(r"\b(?:three|3)\s+(?:\w+\s+)?laureates?\b|\btrio\b", q_low))
+    limit = 3 if wants_three else (1 if (len(scored) >= 2 and scored[0][0] >= scored[1][0] + 1.5) else 2)
     out: list[dict[str, Any]] = []
     seen_u: set[str] = set()
     for _, _, _, info in scored[:limit]:
