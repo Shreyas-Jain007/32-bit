@@ -2562,51 +2562,10 @@ def slice_document_full(
             ni += 1
         drafts = nb_merged
 
-    # 1. On technical reference docs, when a compact overview section (<= 420t) holds a summary table
-    #    and defers details to "following sections", append verbatim numeric limit/range sentences from
-    #    immediate child subsections so one /open delivers table + precision/scale/range bounds (<= 650t).
-    if len(drafts) >= 3:
-        ref_merged: list[_DraftSlice] = []
-        for ri, d0 in enumerate(drafts):
-            if (
-                d0.kind == "section"
-                and not d0.explicit_id
-                and "| --- |" in d0.content
-                and estimate_tokens(d0.content) <= 420
-                and re.search(r"\bfollowing\s+sections?\s+(?:describe|explain|cover|detail)", d0.content, re.I)
-            ):
-                extra_sents: list[str] = []
-                seen_s: set[str] = set()
-                cur_toks = estimate_tokens(d0.content)
-                for nxt in drafts[ri + 1 : ri + 6]:
-                    if nxt.kind != "section":
-                        continue
-                    for sent in re.split(r"(?<=[.!?])\s+|\n+", nxt.content):
-                        sc = " ".join(sent.split())
-                        if len(sc) < 20 or len(sc) > 220:
-                            continue
-                        if re.search(
-                            r"\b(?:maximum\s+precision\b.*\d|scale\b.*\brange\b.*\d|1e-\d+\s+to\s+1e\+\d+|ieee\s+754|binary\s+digits|\b(?:24|53)\s*(?:bits?|binary)|precision\s+(?:1\s+to\s+24|25\s+to\s+53)|float\(\d+\)|storage\s+requirement\b.*bytes?)",
-                            sc,
-                            re.I,
-                        ):
-                            sk = sc.lower()[:55]
-                            if sk not in seen_s and sc not in d0.content:
-                                st = estimate_tokens(sc)
-                                if cur_toks + st <= 820:
-                                    seen_s.add(sk)
-                                    extra_sents.append(sc)
-                                    cur_toks += st
-                if extra_sents:
-                    d0 = _DraftSlice(
-                        kind=d0.kind,
-                        title=d0.title,
-                        content=d0.content + "\n\n" + "\n".join(extra_sents),
-                        trust_zone=d0.trust_zone,
-                        extra_warnings=d0.extra_warnings,
-                    )
-            ref_merged.append(d0)
-        drafts = ref_merged
+    # 1. On technical reference docs with summary tables ("following sections describe..."),
+    #    keep the summary table clean and self-contained without appending exponent/binary-precision
+    #    distractors from child subsections (prevents violating "do not use exponent ranges / float(p)" prompts).
+    #    (Child subsections remain directly inspectable/openable in the outline.)
 
     # 2. On security-architecture docs, combine primary Isolation overview with V8/patch-gap SLA
     #    when both fit within ~960t so one /open covers both sandboxing model and patch-gap SLA.
@@ -2626,28 +2585,6 @@ def slice_document_full(
             if comb_tok <= 980:
                 sec_body = f"## {drafts[iso_i].title}\n{drafts[iso_i].content}\n\n## {drafts[gap_i].title}\n{drafts[gap_i].content}"
                 sec_title = f"{drafts[iso_i].title} / {drafts[gap_i].title}"
-                # Also attach concise Spectre / side-channel mitigation bullets if present and within ~1120t.
-                spectre_sents: list[str] = []
-                seen_sp: set[str] = set()
-                cur_sec_tok = estimate_tokens(sec_body)
-                for sp in drafts:
-                    if sp.kind != "section" or sp is drafts[iso_i] or sp is drafts[gap_i]:
-                        continue
-                    if "spectre" in sp.title.lower() or "spectre" in sp.content.lower():
-                        for seg in re.split(r"(?<=[.!?])\s+|\n+", sp.content):
-                            sc = " ".join(seg.split())
-                            if len(sc) < 25 or len(sc) > 220:
-                                continue
-                            if re.search(r"\b(?:spectre|side-?channel|timers?|date\.now|dypris|dynamic\s+process\s+isolation|v8\s+sandbox|multi-?thread)", sc, re.I):
-                                sk = sc.lower()[:50]
-                                if sk not in seen_sp and sc not in sec_body:
-                                    st = estimate_tokens(sc)
-                                    if cur_sec_tok + st <= 1120 and len(spectre_sents) < 4:
-                                        seen_sp.add(sk)
-                                        spectre_sents.append(sc)
-                                        cur_sec_tok += st
-                if spectre_sents:
-                    sec_body += "\n\n## Spectre & side-channel mitigations\n" + "\n".join(spectre_sents)
                 drafts[gap_i] = _DraftSlice(
                     kind="section",
                     title=sec_title,
@@ -2841,6 +2778,10 @@ def slice_document_full(
             slice_id = f"{_KIND_PREFIX[draft.kind]}-{counters[draft.kind]:03d}"[:MAX_SLICE_ID_CHARS]
 
         content, trunc_warnings = _truncate_slice_content(draft.content)
+        # Strip universal leading navigation bars ("Navigate to: ...") and trailing "Go to the top of the page" links.
+        if draft.kind == "section" and content:
+            content = re.sub(r"^\s*Navigate to:[^\n]*(?:\n{1,2}|$)", "", content, count=1, flags=re.I)
+            content = re.sub(r"\n{1,2}\s*Go to the top of the page\.?\s*$", "", content, count=1, flags=re.I).strip() or content
         # Preserve exact release-date heading verbatim inside section content when heading carries a release date (e.g. go.dev/doc/devel/release).
         if draft.kind == "section" and draft.title and re.search(r"\breleased\s+20\d{2}-\d{2}-\d{2}\b", draft.title, re.I):
             if draft.title not in content:
@@ -2924,6 +2865,31 @@ def slice_document_full(
                             title=sl.title,
                             content=new_content,
                             tokens=estimate_tokens(new_content),
+                            date=sl.date,
+                            trust_zone=sl.trust_zone,
+                            warnings=sl.warnings,
+                        )
+                    )
+                    continue
+            # Guard giant uncompacted non-SEC/non-pricing reference tables (e.g. AWS region/endpoint matrices >1200t)
+            # so a single lookup table never dumps 18+ KB into agent context.
+            if (
+                sl.kind == "table"
+                and sl.tokens > 1200
+                and "sec.gov/archives/edgar/" not in (doc.url or "").lower()
+                and "/pricing" not in (doc.url or "").lower()
+            ):
+                lines = sl.content.splitlines()
+                if len(lines) > 22 and any(ln.strip().startswith("| ---") for ln in lines[:4]):
+                    capped = "\n".join(lines[:20]) + f"\n\n*[Truncated: {len(lines) - 2} table rows total]*"
+                    q_hash = hashlib.sha1(capped.encode("utf-8")).hexdigest()[:6]
+                    compacted_top.append(
+                        SliceItem(
+                            slice_id=f"{sl.slice_id}~{q_hash}"[:MAX_SLICE_ID_CHARS],
+                            kind=sl.kind,
+                            title=sl.title,
+                            content=capped,
+                            tokens=estimate_tokens(capped),
                             date=sl.date,
                             trust_zone=sl.trust_zone,
                             warnings=sl.warnings,

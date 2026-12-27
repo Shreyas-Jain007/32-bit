@@ -987,7 +987,7 @@ def _fetch_open_web_fallback(query: str, deadline: float, role: str | None = Non
             # official pricing, limits/quotas, or security/isolation docs instead of generic review aggregators.
             _ROLE_SEARCH_HINTS = {
                 "finance": "official pricing cost free tier",
-                "engineering": "official documentation limits quotas architecture",
+                "engineering": "official documentation limits memory cpu quotas",
                 "security": "official security model isolation encryption KMS",
                 "legal": "official terms policy legal compliance",
                 "compliance": "official compliance certifications security policy",
