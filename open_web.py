@@ -531,14 +531,48 @@ def _match_eol_product(query: str, deadline: float) -> tuple[str, str] | None:
     best = max(hits, key=len)
     return best, best
 _EOL_CONTEXT_RE = re.compile(
-    r"\b(?:lts|long[- ]term\s+support|release\s+dates?|original\s+release|release\s+notes|eol|end[- ]of[- ]life|supported\s+version|"
-    r"initial\s+(?:stable\s+)?(?:series|release)|stable\s+(?:series|release)|feature\s+series|minor\s+series)\b",
+    r"\b(?:lts|long[- ]term\s+support|release\s+dates?|release\s+series|release\s+history|original\s+release|"
+    r"release\s+notes?|eol|end[- ]of[- ]life|supported\s+(?:version|release)|"
+    r"initial\s+(?:stable\s+)?(?:series|release)|stable\s+(?:series|release)|feature\s+series|minor\s+series|"
+    r"(?:latest|newest|current|most\s+recent)(?:\s+[\w.+-]+){0,4}\s+(?:release|version))\b",
     re.IGNORECASE,
 )
+_AS_OF_ISO_RE = re.compile(r"\bas\s+of\s+((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})\b", re.IGNORECASE)
 _AS_OF_RE = re.compile(
     rf"\bas\s+of\s+({_MONTH_ALT})\.?\s+([0-3]?\d),?\s+((?:19|20)\d{{2}})\b",
     re.IGNORECASE,
 )
+_AS_OF_MONTH_YEAR_RE = re.compile(
+    rf"\bas\s+of\s+({_MONTH_ALT})\.?\s+((?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_as_of_date(query: str, default: dt.date) -> dt.date:
+    """Parse an explicit 'as of <date>' cutoff, including month+year spellings."""
+    im = _AS_OF_ISO_RE.search(query)
+    if im:
+        try:
+            return dt.date(int(im.group(1)), int(im.group(2)), int(im.group(3)))
+        except ValueError:
+            pass
+    am = _AS_OF_RE.search(query)
+    if am:
+        try:
+            return dt.date(int(am.group(3)), _MONTH_MAP[am.group(1).lower()], int(am.group(2)))
+        except ValueError:
+            pass
+    my = _AS_OF_MONTH_YEAR_RE.search(query)
+    if my:
+        try:
+            year = int(my.group(2))
+            month = _MONTH_MAP[my.group(1).lower()]
+            if month == 12:
+                return dt.date(year, 12, 31)
+            return dt.date(year, month + 1, 1) - dt.timedelta(days=1)
+        except ValueError:
+            pass
+    return default
 _CAP_ENTITY_RE = re.compile(
     r"\b([A-ZÀ-ÖØ-Þ][\w'’.-]+(?:\s+(?:of|the|and|for|de|la|du|des|d['’]))?(?:\s+[A-ZÀ-ÖØ-Þ][\w'’.-]+|\s+d['’][A-ZÀ-ÖØ-Þ][\w'’.-]+){1,3})\b"
 )
@@ -1145,13 +1179,7 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         return []
     raw_prod, slug = matched
 
-    as_of = dt.datetime.now(dt.timezone.utc).date()
-    am = _AS_OF_RE.search(query)
-    if am:
-        try:
-            as_of = dt.date(int(am.group(3)), _MONTH_MAP[am.group(1).lower()], int(am.group(2)))
-        except ValueError:
-            pass
+    as_of = _extract_as_of_date(query, dt.datetime.now(dt.timezone.utc).date())
 
     wants_prev = bool(re.search(r"\b(?:previous|prior|second|before)\b", query, re.I))
 
@@ -1358,10 +1386,12 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
                     resp = client.get(f"https://aclanthology.org/venues/{venue}/")
                     if resp.status_code == 200:
                         found = sorted(
-                            set(re.findall(rf"/volumes/(\d{{4}}\.{re.escape(venue)}-(?:long|main|1))/", resp.text)),
+                            set(re.findall(rf"/volumes/(\d{{4}}\.{re.escape(venue)}-(?:long|short|main|1))/", resp.text)),
                             reverse=True,
                         )
                         if found:
+                            # Sort by year descending, keeping each volume type distinct.
+                            found.sort(key=lambda v: (v.split(".", 1)[0], v), reverse=True)
                             vols = found
                             with _CACHE_LOCK:
                                 _ACL_VENUES[venue] = vols
@@ -1371,11 +1401,36 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
         if not vols:
             return []
 
+        wants_short = bool(re.search(r"\bshort(?:\s+papers?)?\b", query, re.I))
+        if wants_short:
+            kind_vols = [v for v in vols if re.search(r"-(?:short)$", v)]
+            paper_label = "Short Papers"
+        else:
+            kind_vols = [v for v in vols if re.search(r"-(?:long|main|1)$", v)]
+            paper_label = "Long Papers"
+        if not kind_vols:
+            kind_vols = vols
+
         wants_prior = bool(_PRIOR_EDITION_RE.search(query))
-        ordered = (vols[1:2] + vols[:1] + vols[2:4]) if (wants_prior and len(vols) >= 2) else vols[:4]
+        year_match = re.search(r"\b((?:19|20)\d{2})\b", query)
+        explicit_year = year_match.group(1) if year_match else ""
+        selected: list[str] = []
+        label = "most recent edition"
+        if explicit_year:
+            matched = [v for v in kind_vols if v.startswith(f"{explicit_year}.")]
+            if not matched:
+                return []
+            selected = matched[:1]
+            label = f"{explicit_year} edition"
+        elif wants_prior and len(kind_vols) >= 2:
+            selected = kind_vols[1:2]
+            label = "edition before most recent"
+        else:
+            selected = kind_vols[:1]
+
         out: list[dict[str, Any]] = []
         # Return only the requested edition PDF so runners don't burn double bandwidth/tokens on the wrong year.
-        for idx, vol in enumerate(ordered[:1]):
+        for vol in selected:
             year = vol.split(".", 1)[0]
             pdf_url = f"https://aclanthology.org/{vol}.0.pdf"
             try:
@@ -1384,11 +1439,10 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
                     continue
             except Exception:
                 pass
-            label = "edition before most recent" if wants_prior else "most recent edition"
             out.append(
                 {
                     "url": pdf_url,
-                    "title": f"{venue.upper()} {year} Main Conference Long Papers — Front Matter (PDF)",
+                    "title": f"{venue.upper()} {year} Main Conference {paper_label} — Front Matter (PDF)",
                     "snippet": f"Official {venue.upper()} {year} proceedings front matter ({label}) reporting total papers accepted at the main conference and Findings.",
                     "date": f"{year}-07-01",
                 }
