@@ -2160,6 +2160,31 @@ def _search_wikipedia(query: str, deadline: float) -> list[dict[str, Any]]:
             or (hn_base and hn_base in it["snippet"].lower())
             or (asks_river and "river" in it["title"].lower())
         ]
+
+        # For superlative relation queries (e.g., "longest river within X"), tighten the set to
+        # the hopped person, exact query entities, and pages whose snippet matches the
+        # superlative relation phrase (e.g., "the longest river within X").
+        sup_words = {m.group(0).lower() for m in re.finditer(r"\b(?:longest|largest|highest|tallest|deepest|oldest|shortest|smallest|biggest)\b", q_low)}
+        ent_place_tokens = set()
+        for e in entities:
+            ent_place_tokens.update(t for t in re.findall(r"[a-z]+", e.lower()) if len(t) >= 4)
+        super_rel_re = None
+        if sup_words and ent_place_tokens:
+            sup_alt = "|".join(re.escape(sw) for sw in sorted(sup_words))
+            place_alt = "|".join(re.escape(t) for t in sorted(ent_place_tokens))
+            super_rel_re = re.compile(rf"\b(?:{sup_alt})\s+\S+\s+(?:within|in|of)\s+(?:{place_alt})", re.I)
+
+        if super_rel_re is not None:
+            strict: list[dict[str, Any]] = []
+            for it in filtered:
+                clean_t = re.sub(r"\s*[-–|]\s*Wikipedia$", "", it["title"], flags=re.I).strip()
+                tf = _fold_diacritics(clean_t)
+                is_hop = it["title"].lower() == f"{hn_low} - wikipedia"
+                is_ent = any(tf == _fold_diacritics(e) for e in entities)
+                snip = str(it.get("snippet") or "").lower()
+                if is_hop or is_ent or bool(super_rel_re.search(snip)):
+                    strict.append(it)
+            filtered = strict
         if filtered:
             out = filtered
     # Drop irrelevant derivative Wikipedia pages ((book), subway stations, or verbose location-duplicate titles).
