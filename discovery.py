@@ -1329,6 +1329,16 @@ def _compute_trust_scores(candidates: list[_RawCandidate]) -> tuple[list[float],
                 aff_pen += 0.06
             score -= aff_pen
 
+        # Demote obvious non-English regional mirrors behind the canonical English primary page
+        # (e.g. www.aws.eu, /de-de/, /ja-jp/, fr.wikipedia.org) when the query is English/ASCII.
+        if (
+            host == "www.aws.eu"
+            or re.search(r"/(?:de|fr|es|ja|zh|pt|ko|it|ru|nl|pl|sv|tr)(?:-[a-z]{2})?/", path, re.I)
+            or (host.endswith(".wikipedia.org") and not host.startswith("en."))
+        ):
+            score -= 0.18
+            reasons.append("Demoted non-English/regional mirror")
+
         # Confirmed affiliate + listicle pages should never read as trustworthy.
         if affiliate_flags[i] and listicle_flags[i] and not is_strong_empirical:
             score = min(score, 0.14)

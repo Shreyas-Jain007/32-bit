@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -1745,6 +1746,63 @@ def _tokenize_query(text: str) -> list[str]:
     return filtered if filtered else raw
 
 
+def _simhash64(text: str) -> int:
+    """Compute a 64-bit token SimHash using stdlib BLAKE2b (zero extra deps)."""
+    bits = [0] * 64
+    tokens = _WORD_RE.findall(text.lower())[:256]
+    if not tokens:
+        return 0
+    counts: dict[str, int] = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    for tok, wt in counts.items():
+        h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(), "big")
+        for b in range(64):
+            bits[b] += wt if (h >> b) & 1 else -wt
+    out = 0
+    for b in range(64):
+        if bits[b] > 0:
+            out |= 1 << b
+    return out
+
+
+def _fts5_bm25_scores(slices: list[SliceItem], q_unique: list[str]) -> list[float]:
+    """Compute normalized Porter-stemmed SQLite FTS5 BM25 scores (0..1) per slice."""
+    n = len(slices)
+    if n < 2 or not q_unique:
+        return [0.0] * n
+    safe_terms = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in q_unique]
+    safe_terms = [t for t in safe_terms if len(t) >= 2][:16]
+    if not safe_terms:
+        return [0.0] * n
+    fts_q = " OR ".join(f'"{t}"*' if len(t) >= 5 else f'"{t}"' for t in safe_terms)
+    raw = [0.0] * n
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute('CREATE VIRTUAL TABLE docs USING fts5(title, content, tokenize="porter unicode61")')
+            conn.executemany(
+                "INSERT INTO docs(rowid, title, content) VALUES (?, ?, ?)",
+                [(i + 1, s.title[:300], s.content[:4000]) for i, s in enumerate(slices)],
+            )
+            rows = conn.execute(
+                "SELECT rowid, bm25(docs, 3.0, 1.0) FROM docs WHERE docs MATCH ?",
+                (fts_q,),
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return raw
+        # SQLite FTS5 bm25() returns negative scores (more negative = better match).
+        best = max(-float(sc) for _, sc in rows) or 1.0
+        for rowid, sc in rows:
+            if 1 <= rowid <= n:
+                raw[rowid - 1] = max(0.0, min(1.0, (-float(sc)) / best))
+    except sqlite3.Error:
+        return [0.0] * n
+    return raw
+
+
 def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
     if not slices:
         return []
@@ -1975,7 +2033,9 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
             if re.search(r"(?:\bper\s+(?:1m|million|gb-?second|vcpu-?second|gib-?second)\b|\bfree\s+tier\b|\brequests?-based\b|\binstance-based\b)", full_text, re.I):
                 score += 4.5
             if sl.kind == "table":
-                if "services" in tl_low and "jobs" not in q_unique and "batch" not in q_unique:
+                if "services pricing (" in tl_low and "jobs" not in q_unique and "batch" not in q_unique:
+                    score += 13.0
+                elif "services" in tl_low and "jobs" not in q_unique and "batch" not in q_unique:
                     score += 5.0
                 elif re.search(r"\b(?:delayed\s+)?jobs\b", tl_low) and "jobs" not in q_unique and "job" not in q_unique:
                     score -= 3.5
@@ -2034,6 +2094,12 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
 
         score += _ZONE_PRIORITY.get(sl.trust_zone, 0.0)
         scores.append(score)
+
+    # Blend normalized Porter-stemmed SQLite FTS5 BM25 scores (0..4.0) for morphological recall
+    # ("dedication"<->"dedicated", "isolation"<->"isolates", "encrypted"<->"encryption").
+    fts_norm = _fts5_bm25_scores(slices, q_unique)
+    for i in range(len(scores)):
+        scores[i] += 4.0 * fts_norm[i]
 
     return scores
 
@@ -2883,7 +2949,26 @@ def slice_document_full(
     max_out = 40 if is_bench_site else (10 if is_pdf else (8 if is_wiki_doc else min(12, MAX_SLICES)))
     total_slices = len(ranked_slices)
     if total_slices > max_out:
-        head = ranked_slices[:max_out]
+        # SimHash near-duplicate dedup while selecting the compact outline (full pool stays in all_slices_by_id).
+        head: list[SliceItem] = []
+        seen_hashes: list[tuple[str, int]] = []
+        for cand in ranked_slices:
+            if len(head) >= max_out:
+                break
+            if cand.tokens >= 30:
+                sh = _simhash64(cand.content)
+                if any(k == cand.kind and (sh ^ prev).bit_count() <= 3 for k, prev in seen_hashes):
+                    continue
+                seen_hashes.append((cand.kind, sh))
+            head.append(cand)
+        if len(head) < min(max_out, total_slices):
+            picked = {s.slice_id for s in head}
+            for cand in ranked_slices:
+                if len(head) >= max_out:
+                    break
+                if cand.slice_id not in picked:
+                    head.append(cand)
+                    picked.add(cand.slice_id)
         if not is_wiki_doc:
             present_ids = {s.slice_id for s in head}
             for need_kind in ("table", "chart"):
