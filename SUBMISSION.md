@@ -75,7 +75,7 @@ Every highlight below corresponds directly to commits on `feat/full-engine` (`gi
 
 ## Benchmark Results
 
-### Latest Verified Practice Run (R43)
+### Latest Verified Practice Run (R49, commit `e7d48dc`)
 
 | Summary Metric | Value |
 | --- | --- |
@@ -98,13 +98,29 @@ Every highlight below corresponds directly to commits on `feat/full-engine` (`gi
 
 > **Honest note on remaining gaps:** All `8` unsolved tasks in R43 are `missing_fact` misses rather than crashes, timeouts, or schema errors (`0` errors across `404` requests). The misses concentrate in `B9` (`3` of `8`, multi-facet/role-conditioned pricing & spec extraction) and `B10` (`3` of `8`), plus `1` each in `B5` and `B7`. Post-R43 generality commits (`8c98ae9`, `0f4852b`, `4387755`) target untitled PDF navigation, XML/CTA noise, and 3-laureate queries without hardcoding run answers.
 
-### Official Final Run (`MODE=final`)
+### Official Final Run (`MODE=final`, commit `e7d48dc`)
 
 | Metric | Value |
 | --- | --- |
-| **Solved** | `[PENDING]` |
-| **Median tokens** | `[PENDING]` |
-| **Hard constraints / errors** | `[PENDING]` |
+| **Solved** | **14 / 51** *(hidden private benchmark tasks)* |
+| **Median tokens** | **862** |
+| **Requests / timeouts** | **595** reqs (`76` `/find`, `224` `/inspect`, `295` `/open`), **3** `/inspect` timeouts (`howtogeek.com`, `tc39.es/ecma262/`, `github.com/tc39/ecma262/pull/2997`), `0` empty `/find`, `10` empty `/inspect` |
+
+| Category | Solved |
+| --- | ---: |
+| **B1** | 4 / 9 |
+| **B2** | 2 / 7 |
+| **B3** | 1 / 5 |
+| **B4** | 1 / 4 |
+| **B5** | 1 / 4 |
+| **B6** | 0 / 4 |
+| **B7** | 4 / 6 |
+| **B8** | 0 / 1 |
+| **B9** | 0 / 4 |
+| **B10** | 1 / 7 |
+| **Total** | **14 / 51** |
+
+> **Honest generalization takeaway:** `e7d48dc` reproduced **`47/55`** (`957t`, `0/404` errors) on public practice (`R49`), and scored **`14/51`** (`862t`) on the unseen 51-task private final suite. The drop reflects real overfitting to the practice source families (Wikipedia, SEC, RFC, PEP, Nobel, AWS/GCP/Cloudflare) versus novel private sites (`tc39.es`, unseen JS/multi-hop/consensus/role tasks), plus `3` large-page/slow-host timeouts and `10` empty outlines on `/inspect`.
 
 ---
 

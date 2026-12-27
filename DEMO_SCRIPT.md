@@ -86,7 +86,7 @@ ENGINE_CMD=".venv/bin/python server.py --port 8787" PORT=8787 \
 
 ## Beat 5 — `2:15–2:40` · Benchmark Status & Produck Trace
 
-**Voiceover:** "On practice run R43 we scored 47 out of 55 with 957 median tokens and zero errors across 404 requests; the remaining eight misses are `missing_fact` gaps mostly in B9 and B10, and the final run plus clean-session Produck replay are queued next."
+**Voiceover:** "On practice run R49 we scored 47 out of 55 with 957 median tokens and zero errors across 404 requests; on the unseen 51-task private final suite we scored 14 out of 51 with 862 median tokens — highlighting strong table extraction (B1/B7) and clear next steps for private-site generalization."
 
 **On screen:** Open [`SUBMISSION.md`](SUBMISSION.md) at the Benchmark Results and Produck tables (no secrets on screen):
 
@@ -94,4 +94,4 @@ ENGINE_CMD=".venv/bin/python server.py --port 8787" PORT=8787 \
 sed -n '/^## Benchmark Results/,/^## Quick Reproduce/p' SUBMISSION.md
 ```
 
-End on the clean `47 / 55`, `medTok = 957`, `0 / 404` errors summary line. Stop recording by `2:40`.
+End on the clean `47 / 55` practice (`957t`, `0 / 404` errors) and `14 / 51` private final (`862t`) summary lines. Stop recording by `2:40`.
