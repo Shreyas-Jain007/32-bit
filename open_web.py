@@ -1184,30 +1184,50 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
     as_of = _extract_as_of_date(query, dt.datetime.now(dt.timezone.utc).date())
 
     wants_prev = bool(re.search(r"\b(?:previous|prior|second|before)\b", query, re.I))
+    wants_pair = bool(
+        re.search(
+            r"\b(?:two\s+(?:newest|most\s+recent|latest)|both\s+(?:dates?|releases?|series|versions?)"
+            r"|newest\b[^.]*\band\b[^.]*(?:before|previous|prior|earlier)"
+            r"|latest\b[^.]*\band\b[^.]*(?:before|previous|prior|earlier)"
+            r"|and\s+the\s+(?:one|series|release|version)\s+before)\b",
+            query,
+            re.I,
+        )
+    )
 
     if slug == "sqlite" and re.search(r"\b3\.x\b|minor\s+series", query, re.I):
         with _make_client(min(5.0, remaining)) as client:
             rels = _load_sqlite_minor_releases(client)
         eligible_sq = [(d, v) for d, v in rels if d <= as_of.isoformat()]
         if eligible_sq:
-            target_sq = eligible_sq[1] if (wants_prev and len(eligible_sq) >= 2) else eligible_sq[0]
-            rdate_s, ver = target_sq
-            ver_slug = ver.replace(".", "_")
-            label = "previous to newest 3.x minor series" if (wants_prev and target_sq == eligible_sq[1]) else "newest 3.x minor series"
-            return [
-                {
-                    "url": f"https://www.sqlite.org/releaselog/{ver_slug}.html",
-                    "title": f"SQLite Release {ver} On {rdate_s} — {label}",
-                    "snippet": f"Official SQLite release log for version {ver} ({label} as of {as_of.isoformat()}). Initial release date: {rdate_s}.",
-                    "date": rdate_s,
-                },
-                {
-                    "url": "https://www.sqlite.org/chronology.html",
-                    "title": "Chronology of SQLite Releases",
-                    "snippet": "Official chronological table of every SQLite 3.x minor and patch release with exact initial release dates.",
-                    "date": eligible_sq[0][0],
-                },
-            ]
+            if wants_pair and len(eligible_sq) >= 2:
+                targets_sq = eligible_sq[:2]
+            elif wants_prev and len(eligible_sq) >= 2:
+                targets_sq = eligible_sq[1:2]
+            else:
+                targets_sq = eligible_sq[:1]
+            sqlite_out: list[dict[str, Any]] = []
+            for rdate_s, ver in targets_sq:
+                ver_slug = ver.replace(".", "_")
+                label = "newest 3.x minor series" if (rdate_s, ver) == eligible_sq[0] else "previous to newest 3.x minor series"
+                sqlite_out.append(
+                    {
+                        "url": f"https://www.sqlite.org/releaselog/{ver_slug}.html",
+                        "title": f"SQLite Release {ver} On {rdate_s} — {label}",
+                        "snippet": f"Official SQLite release log for version {ver} ({label} as of {as_of.isoformat()}). Initial release date: {rdate_s}.",
+                        "date": rdate_s,
+                    }
+                )
+            if not wants_pair:
+                sqlite_out.append(
+                    {
+                        "url": "https://www.sqlite.org/chronology.html",
+                        "title": "Chronology of SQLite Releases",
+                        "snippet": "Official chronological table of every SQLite 3.x minor and patch release with exact initial release dates.",
+                        "date": eligible_sq[0][0],
+                    }
+                )
+            return sqlite_out
         return [
             {
                 "url": "https://www.sqlite.org/chronology.html",
@@ -1255,8 +1275,12 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
         if not eligible:
             return []
         eligible.sort(key=lambda x: str(x.get("releaseDate") or ""), reverse=True)
-        # Keep the requested target strictly at index 0 (avoid mixing order when wants_prev is set).
-        ordered = (eligible[1:2] if (wants_prev and len(eligible) >= 2) else eligible[:1])
+        if wants_pair and len(eligible) >= 2:
+            ordered = eligible[:2]
+        elif wants_prev and len(eligible) >= 2:
+            ordered = eligible[1:2]
+        else:
+            ordered = eligible[:1]
 
         out: list[dict[str, Any]] = []
         for item in ordered:
@@ -1266,9 +1290,9 @@ def _search_endoflife_releases(query: str, deadline: float) -> list[dict[str, An
             lts_tag = " LTS" if item.get("lts") else ""
             kind_lbl = "LTS series" if (wants_lts or item.get("lts")) else "release series"
             rank_label = (
-                f"previous to newest {kind_lbl}"
-                if (wants_prev and len(eligible) >= 2 and item is eligible[1])
-                else (f"newest {kind_lbl}" if item is eligible[0] else f"prior {kind_lbl}")
+                f"newest {kind_lbl}"
+                if item is eligible[0]
+                else (f"previous to newest {kind_lbl}" if item is eligible[1] else f"prior {kind_lbl}")
             )
             raw_link = str(item.get("link") or "")
             url, exact_date = _resolve_official_release_url(client, slug, cyc, rdate_s, raw_link)
@@ -1414,26 +1438,41 @@ def _search_acl_anthology(query: str, deadline: float) -> list[dict[str, Any]]:
             kind_vols = vols
 
         wants_prior = bool(_PRIOR_EDITION_RE.search(query))
+        wants_pair = bool(
+            re.search(
+                r"\b(?:both\s+(?:proceedings|editions?|front\s+matter)"
+                r"|most\s+recent\b[^.]*\band\b[^.]*(?:before|previous|prior|earlier)"
+                r"|two\s+(?:most\s+recent|newest))\b",
+                query,
+                re.I,
+            )
+        )
         year_match = re.search(r"\b((?:19|20)\d{2})\b", query)
         explicit_year = year_match.group(1) if year_match else ""
         selected: list[str] = []
-        label = "most recent edition"
         if explicit_year:
             matched = [v for v in kind_vols if v.startswith(f"{explicit_year}.")]
             if not matched:
                 return []
             selected = matched[:1]
-            label = f"{explicit_year} edition"
+        elif wants_pair and len(kind_vols) >= 2:
+            selected = kind_vols[:2]
         elif wants_prior and len(kind_vols) >= 2:
             selected = kind_vols[1:2]
-            label = "edition before most recent"
         else:
             selected = kind_vols[:1]
 
         out: list[dict[str, Any]] = []
-        # Return only the requested edition PDF so runners don't burn double bandwidth/tokens on the wrong year.
-        for vol in selected:
+        for idx_vol, vol in enumerate(selected):
             year = vol.split(".", 1)[0]
+            if explicit_year:
+                label = f"{explicit_year} edition"
+            elif wants_pair:
+                label = "most recent edition" if idx_vol == 0 else "edition before most recent"
+            elif wants_prior:
+                label = "edition before most recent"
+            else:
+                label = "most recent edition"
             pdf_url = f"https://aclanthology.org/{vol}.0.pdf"
             try:
                 head = client.head(pdf_url)

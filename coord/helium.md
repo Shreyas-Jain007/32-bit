@@ -39,3 +39,9 @@
 - **Done:** `open_web.py` PEP selection now strips contrastive clauses ("rather than / instead of / not the ...") before token scoring and recognizes a dedicated generic-alias statement as the type-parameter syntax proposal. Live in-process probe now resolves the dedicated-statement query to `PEP 695 — Type Parameter Syntax`; PEP 585/594 queries remain unchanged.
 - **Tests:** Added synthetic PEP test in `tests/test_open_web_official.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 71 passed.
 - **Practice runs used (cumulative):** unchanged.
+
+## [2026-12-27 09:55 IST] Paired-series release and paired-edition ACL queries
+- **Branch / SHA:** `fix/remaining` (pending commit)
+- **Done:** `open_web.py` EOL resolver now detects two-newest/both-series queries and returns the newest + previous official source in newest-first order (Go/Ruby/Django official pages; SQLite `x.y.0` release logs with the as-of cutoff applied and no unfiltered chronology table). ACL resolver likewise returns the two most recent proceedings front-matter PDFs when the query asks for both editions while preserving prior-only behavior. Verified live official lookups for all four paired-series tasks resolve both dates newest-first.
+- **Tests:** Added paired-series EOL/SQLite and paired-edition ACL assertions in `tests/test_open_web_freshness.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 73 passed.
+- **Practice runs used (cumulative):** unchanged.
