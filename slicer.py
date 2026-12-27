@@ -1885,13 +1885,27 @@ def _score_slices(slices: list[SliceItem], query: str) -> list[float]:
         if any(k in q_unique for k in ("designer", "original", "architect")) and re.search(r"\b(?:originally\s+)?designed\s+by\b", full_text, re.I):
             score += 6.0
         # For docs pricing/limits queries, boost primary Pricing / Account plan limits sections
-        # (ahead of add-on sub-products like Vectorize / Durable Objects when not named in the query).
-        if ("plan" in q_unique or "paid" in q_unique or "pricing" in q_unique):
+        # (ahead of add-on sub-products when not named in the query).
+        if any(k in q_unique for k in ("plan", "plans", "paid", "pricing", "price", "billing", "cost")):
             tl = sl.title.strip().lower()
-            if tl in ("pricing", "workers", "account plan limits", "plan limits", "workers plans"):
-                score += 4.5
-                if re.search(r"\b(?:minimum\s+charge|included\s+per\s+month|additional\s+million)\b", full_text, re.I):
-                    score += 6.0
+            primary_plan_title = bool(re.search(r"\b(?:pricing|plans?|billing|subscriptions?|tiers?)\b", tl)) or tl in (
+                "workers",
+                "account plan limits",
+                "plan limits",
+                "workers plans",
+            )
+            addon_title = bool(re.search(r"\badd[-\s]?ons?\b|\bextras?\b|\boptional\b|\bintegrations?\b", tl))
+            if primary_plan_title:
+                score += 6.0
+                if re.search(
+                    r"\b(?:minimum|base\s+(?:fee|price|charge)|per\s+(?:month|account)|monthly|included|includes|"
+                    r"additional\s+(?:million|request)|extra\s+(?:million|request)|free\s+plan|paid\s+plan)\b",
+                    full_text,
+                    re.I,
+                ):
+                    score += 4.0
+            if addon_title and not re.search(r"\badd[-\s]?ons?\b|\bextras?\b|\boptional\b|\bintegrations?\b", q_clean, re.I):
+                score -= 6.0
         # On security architecture docs, surface both isolation/sandboxing and V8 patch-gap/SLA sections.
         tl_low = sl.title.strip().lower()
         if tl_low in ("isolation", "sandboxing", "isolate security"):
@@ -2089,6 +2103,21 @@ def _compact_table_for_query(content: str, query: str, url: str = "") -> str:
                 entities.append(tok)
     if not entities:
         return content
+    # Query terms already present in the table header are dimensions, not row entities.
+    # Dropping them prevents broad queries (e.g. a plan/limits lookup) from compacting a table
+    # down to one unrelated row whose label happens to repeat a header word.
+    header_low = " ".join(header_lines).lower()
+    header_filtered = [
+        ent for ent in entities
+        if not (
+            re.search(rf"(?<![a-z0-9]){re.escape(ent)}(?![a-z0-9])", header_low)
+            if re.search(r"[^a-z0-9]", ent)
+            else re.search(rf"\b{re.escape(ent)}\b", header_low)
+        )
+    ]
+    if not header_filtered:
+        return content
+    entities = header_filtered
     # Match only non-skip entity rows (also skip broad "United States" / "Total" summary rows when specific entity matched).
     matched: list[str] = []
     for ln in data_lines:
@@ -2527,21 +2556,33 @@ def slice_document_full(
         drafts = ref_merged
 
     # 2. On security-architecture docs, combine primary Isolation overview with V8/patch-gap SLA
-    #    when both fit within ~960t so one /open covers both sandboxing model and patch-gap SLA.
+    #    when both fit within ~1200t so one /open covers both sandboxing model and patch-gap SLA.
     url_low_all = (doc.url or "").lower()
-    if len(drafts) >= 2 and ("security-model" in url_low_all or "/security" in url_low_all):
+    if len(drafts) >= 2:
         iso_i = -1
         gap_i = -1
+        _iso_title_re = re.compile(r"\b(?:isolation|isolates?|sandbox(?:ing)?)\b", re.I)
+        _iso_exclude_re = re.compile(r"\b(?:why\s+not|process|step|dynamic|api\s+design)\b", re.I)
+        _gap_title_re = re.compile(
+            r"\b(?:patch\s+gap|v8\s+bugs?|patch\s+sla|patch\s+policy|security\s+patch(?:es|ing)?|"
+            r"v8\s+(?:fix|patch|bug|update)|(?:fixes?|patches?)\s+ship)\b",
+            re.I,
+        )
         for di, dr in enumerate(drafts):
             tl = dr.title.strip().lower()
             if dr.kind == "section" and not dr.explicit_id:
-                if iso_i < 0 and tl in ("isolation", "sandboxing", "isolate security") and estimate_tokens(dr.content) <= 520:
+                is_iso = bool(_iso_title_re.search(tl)) and not bool(_iso_exclude_re.search(tl))
+                is_gap = bool(_gap_title_re.search(tl)) or (
+                    ("patch" in tl or "v8" in tl)
+                    and bool(re.search(r"\b(?:patch\s+gap|under\s+\d+\s+hours?|security\s+(?:fix|patch)|v8\s+fix)\b", dr.content, re.I))
+                )
+                if iso_i < 0 and is_iso and estimate_tokens(dr.content) <= 650:
                     iso_i = di
-                elif gap_i < 0 and ("patch gap" in tl or "v8 bugs" in tl) and estimate_tokens(dr.content) <= 480:
+                elif gap_i < 0 and is_gap and estimate_tokens(dr.content) <= 650:
                     gap_i = di
         if iso_i >= 0 and gap_i >= 0 and iso_i != gap_i:
             comb_tok = estimate_tokens(drafts[iso_i].content) + estimate_tokens(drafts[gap_i].content)
-            if comb_tok <= 980:
+            if comb_tok <= 1200:
                 sec_body = f"## {drafts[iso_i].title}\n{drafts[iso_i].content}\n\n## {drafts[gap_i].title}\n{drafts[gap_i].content}"
                 sec_title = f"{drafts[iso_i].title} / {drafts[gap_i].title}"
                 # Also attach concise Spectre / side-channel mitigation bullets if present and within ~1120t.

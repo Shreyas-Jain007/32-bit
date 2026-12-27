@@ -157,6 +157,80 @@ def test_wikipedia_infobox_skips_maintenance_banner_for_lead() -> None:
     assert outline[0]["slice_id"] == merged[0].slice_id
 
 
+def test_plan_pricing_section_outranks_addon_and_limits_table_keeps_query_dimension_rows() -> None:
+    pricing_html = """<!doctype html><html><head><title>Functions Pricing</title></head><body><main>
+      <h1>Functions paid plan pricing</h1>
+      <section><h2>Overview</h2><p>Functions offers free and paid plans for production workloads with predictable billing across requests.</p></section>
+      <section><h2>Plans</h2><p>The paid plan has a minimum monthly charge of $7 per account. Included usage is 12 million requests per month; additional usage costs $0.42 per additional million requests.</p></section>
+      <section><h2>Compute</h2><p>Compute is billed at $0.03 per additional million CPU milliseconds.</p></section>
+      <section><h2>Add-ons</h2><p>Vector storage add-on pricing is $0.02 per million queried dimensions.</p></section>
+    </main></body></html>"""
+    pricing_doc = FetchedDoc(
+        url="https://example.org/functions/pricing",
+        status=200,
+        content_type="text/html",
+        body_bytes=pricing_html.encode("utf-8"),
+        html=pricing_html,
+    )
+    outline, slices_by_id, _ = slice_document(pricing_doc, "paid plan monthly minimum price per extra million requests")
+    top = slices_by_id[outline[0]["slice_id"]]
+    assert top.title == "Plans"
+    assert "$7 per account" in top.content
+    assert "$0.42 per additional million requests" in top.content
+    assert "Vector storage add-on pricing" not in top.content
+
+    limits_html = """<!doctype html><html><head><title>Functions Limits</title></head><body><main>
+      <h1>Functions limits</h1>
+      <section><h2>Account plan limits</h2>
+        <p>Limits for the free and paid plans.</p>
+        <table><tr><th>Feature</th><th>Free</th><th>Paid</th></tr>
+          <tr><td>Requests</td><td>100,000/day</td><td>No limit</td></tr>
+          <tr><td>CPU time</td><td>10 ms</td><td>5 min (default 30 s)</td></tr>
+          <tr><td>Memory</td><td>128 MB</td><td>128 MB</td></tr>
+          <tr><td>Subrequests</td><td>50/request</td><td>10,000/request</td></tr>
+          <tr><td>Environment variables</td><td>64/Function</td><td>128/Function</td></tr>
+          <tr><td>Function size</td><td>64 MiB</td><td>64 MiB</td></tr>
+          <tr><td>Startup time</td><td>1 second</td><td>1 second</td></tr>
+        </table>
+      </section>
+    </main></body></html>"""
+    limits_doc = FetchedDoc(
+        url="https://example.org/functions/limits",
+        status=200,
+        content_type="text/html",
+        body_bytes=limits_html.encode("utf-8"),
+        html=limits_html,
+    )
+    for query in ("functions paid plan", "functions paid plan limits"):
+        outline, slices_by_id, _ = slice_document(limits_doc, query)
+        top = slices_by_id[outline[0]["slice_id"]]
+        assert top.kind == "table"
+        assert "| CPU time | 10 ms | 5 min (default 30 s) |" in top.content
+        assert "| Memory | 128 MB | 128 MB |" in top.content
+
+
+def test_security_isolation_and_patch_gap_merge_on_any_doc_path() -> None:
+    html = """<!doctype html><html><head><title>Runtime Architecture</title></head><body><main>
+      <h1>Runtime architecture</h1>
+      <section><h2>Runtime isolation</h2><p>Every tenant runs in an isolated sandbox with separate memory and no cross-tenant data access.</p></section>
+      <section><h2>Security patch gap</h2><p>Engine security patches ship to production in under 24 hours of publication.</p></section>
+      <section><h2>Deployment regions</h2><p>Workloads can be placed in several geographic regions.</p></section>
+    </main></body></html>"""
+    doc = FetchedDoc(
+        url="https://example.org/guide/runtime-architecture",
+        status=200,
+        content_type="text/html",
+        body_bytes=html.encode("utf-8"),
+        html=html,
+    )
+    outline, slices_by_id, _ = slice_document(doc, "tenant isolation and patch gap")
+    top = slices_by_id[outline[0]["slice_id"]]
+    assert "Runtime isolation" in top.title
+    assert "Security patch gap" in top.title
+    assert "isolated sandbox" in top.content
+    assert "under 24 hours" in top.content
+
+
 def test_pdf_acceptance_rate_ranks_first_and_merges_two_parts() -> None:
     pdf = pymupdf.open()
     p1 = pdf.new_page(width=612, height=792)
