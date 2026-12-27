@@ -45,3 +45,9 @@
 - **Done:** `open_web.py` EOL resolver now detects two-newest/both-series queries and returns the newest + previous official source in newest-first order (Go/Ruby/Django official pages; SQLite `x.y.0` release logs with the as-of cutoff applied and no unfiltered chronology table). ACL resolver likewise returns the two most recent proceedings front-matter PDFs when the query asks for both editions while preserving prior-only behavior. Verified live official lookups for all four paired-series tasks resolve both dates newest-first.
 - **Tests:** Added paired-series EOL/SQLite and paired-edition ACL assertions in `tests/test_open_web_freshness.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 73 passed.
 - **Practice runs used (cumulative):** unchanged.
+
+## [2026-12-27 09:58 IST] Nobel multi-laureate chain coverage and scoring
+- **Branch / SHA:** `fix/remaining` (pending commit)
+- **Done:** `open_web.py` `_search_nobel_prize` now strips query-instruction/category noise before matching motivations/names, avoids blanket organization bias when a query also asks for people, keeps bigram matching on content words, and returns up to three resolving laureates for multi-laureate/co-laureate chains (up to four when tied). Multi-prize URL expansion is limited to explicit both/later prize requests with negation handling, "first award" selects the earliest prize in the asked category, and each result URL uses its own prize year as `date`. Live `/find` probes for H-MH-10..13 now return all required laureates and both Bardeen prize URLs.
+- **Tests:** Added synthetic multi-laureate and first-award Nobel tests in `tests/test_open_web_official.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 75 passed.
+- **Practice runs used (cumulative):** unchanged.

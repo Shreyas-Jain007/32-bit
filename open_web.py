@@ -2419,6 +2419,20 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
     return out
 
 
+_NOBEL_MATCH_NOISE = _STD_STOP | frozenset({
+    "about", "absolute", "after", "also", "another", "based", "between", "both",
+    "calendar", "calculate", "co", "co-award", "differ", "difference", "each",
+    "find", "follow", "founder", "founders", "give", "identify", "individual",
+    "individuals", "itself", "joint", "merely", "mother", "father", "daughter",
+    "son", "names", "not", "number", "resolve", "same", "separate", "shared",
+    "share", "substitute", "than", "their", "them", "then", "there", "these",
+    "they", "third", "three", "two", "years", "start", "associated",
+    "chemistry", "physics", "medicine", "physiology", "peace", "literature",
+    "economic", "economics", "her", "his", "she", "he", "him", "hers", "who",
+    "whom", "whose", "which", "what", "when", "where", "why", "how", "many",
+})
+
+
 def _load_nobel_laureates(deadline: float) -> list[dict[str, Any]]:
     global _NOBEL_LAUREATES_CACHE
     with _CACHE_LOCK:
@@ -2463,9 +2477,39 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
     wants_first = "first" in q_low
     wants_woman = bool(re.search(r"\b(?:woman|female|daughter|she|her)\b", q_low))
     wants_male = bool(re.search(r"\bmale\b", q_low))
-    wants_org = any(k in q_low for k in ("committee", "organization", "organisation", "foundation", "institute"))
-    wants_person_birth = bool(re.search(r"\b(?:born|birth|co-laureate|co-recipient|founder)\b", q_low)) and not wants_org
+    has_birth_cue = bool(re.search(r"\b(?:born|birth|birthplace|co-laureate|co-recipient)\b", q_low))
+    wants_org = bool(re.search(r"\b(?:committee|organization|organisation|foundation|institute|institution)\b", q_low))
+    pure_org = wants_org and not has_birth_cue
+    mixed_org = wants_org and has_birth_cue
+    wants_person_birth = bool(re.search(r"\b(?:born|birth|co-laureate|co-recipient|founder)\b", q_low))
+    wants_multi_people = bool(
+        re.search(
+            r"\b(?:co-laureates?|co-recipients?|co-laureate's|shared|share|both|each|"
+            r"two|three|pair|daughter|son|mother|father|individual|individuals|third|"
+            r"names|same\s+(?:award|prize)|joint\s+award)\b",
+            q_low,
+        )
+    )
+    q_multi_prize = re.sub(
+        r"\b(?:not|rather\s+than|instead\s+of)\s+the\s+(?:later|second|previous|earlier)\b[^.;,]*",
+        " ",
+        q_low,
+    )
+    wants_multi_prize = bool(
+        re.search(
+            r"\b(?:later\s+(?:prize|award)|second\s+(?:prize|award)|"
+            r"previous\s+(?:prize|award)|all\s+(?:his|her|their)\s+(?:prizes|awards)|"
+            r"both\s+(?:prizes|awards|prize\s+years))\b",
+            q_multi_prize,
+        )
+    )
     qt = _toks(query)
+    # Drop instruction/function words and category keywords already handled by wanted_cats.
+    qt = {t for t in qt if t not in _NOBEL_MATCH_NOISE and t not in cat_map}
+    q_words_seq = [
+        w for w in re.findall(r"[a-z]+", q_low)
+        if len(w) >= 2 and w not in _NOBEL_MATCH_NOISE and w not in cat_map
+    ]
     # Expand common historical city/nationality aliases for birth-place matching (general geo aliases).
     alias_hits = set(qt)
     if "scottish" in q_low:
@@ -2512,7 +2556,6 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
         m_ov = len(qt & m_toks)
         score += 5.0 * m_ov
         # Exact motivation bigram match distinguishes e.g. "synthesis of new radioactive elements" from generic "radioactive".
-        q_words_seq = re.findall(r"[a-z]+", q_low)
         for i in range(len(q_words_seq) - 1):
             bg = f"{q_words_seq[i]} {q_words_seq[i+1]}"
             if len(bg) >= 9 and bg in all_motivs:
@@ -2534,12 +2577,15 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
                 score += 4.0
         # Gender / org / person cues
         if wants_person_birth:
-            score += -4.0 if is_org else 1.5
+            if mixed_org:
+                score += 0.0 if is_org else 1.5
+            else:
+                score += -4.0 if is_org else 1.5
         if wants_woman and not is_org:
             score += 2.5 if gender == "female" else -1.5
         if wants_male and not is_org:
             score += 2.5 if gender == "male" else -1.5
-        if wants_org:
+        if pure_org:
             score += 4.5 if is_org else -0.5
         if wants_first and all_years:
             yr_min = int(all_years[0]) if all_years[0].isdigit() else 9999
@@ -2575,40 +2621,57 @@ def _search_nobel_prize(query: str, deadline: float) -> list[dict[str, Any]]:
                 for w in qt:
                     if len(w) >= 6 and w not in pm_toks and any(mt.startswith(w[:6]) for mt in pm_toks if len(mt) >= 6):
                         ps += 1.5
-                scored_prizes.append((ps, pyear, facts_url, pmotiv))
-            scored_prizes.sort(key=lambda x: (-x[0], x[1]))
+                scored_prizes.append((ps, pyear, facts_url, pmotiv, pcat))
+            if wants_first:
+                # A "first award" question on a repeat laureate means their earliest prize in the asked category.
+                scored_prizes.sort(key=lambda x: (0 if x[4] in wanted_cats else 1, x[1], -x[0]))
+            else:
+                scored_prizes.sort(key=lambda x: (-x[0], x[1]))
             target_urls: list[str] = []
+            target_years: list[str] = []
             if scored_prizes:
                 target_urls.append(scored_prizes[0][2])
-                if ("later" in q_low or "second" in q_low or "previous" in q_low) and len(scored_prizes) >= 2:
+                target_years.append(scored_prizes[0][1])
+                if wants_multi_prize and len(scored_prizes) >= 2:
                     target_urls.append(scored_prizes[1][2])
+                    target_years.append(scored_prizes[1][1])
             else:
                 wiki_url = str(((l.get("wikipedia") or {}).get("english")) or "").strip()
                 if wiki_url:
                     target_urls.append(wiki_url)
             if target_urls:
-                scored.append((score, all_years[0] if all_years else "9999", l, {"name": name, "urls": target_urls, "bdate": bdate, "bplace": b_text.strip(), "years": all_years, "motiv": all_motivs}))
+                scored.append((score, all_years[0] if all_years else "9999", l, {"name": name, "urls": target_urls, "url_years": target_years, "bdate": bdate, "bplace": b_text.strip(), "years": all_years, "motiv": all_motivs}))
 
     if not scored:
         return []
     scored.sort(key=lambda x: (-x[0], x[1]))
-    # Keep only the top decisive laureate when it clearly leads #2 (saves ~2-3k tokens on multi-hop runs).
-    limit = 1 if (len(scored) >= 2 and scored[0][0] >= scored[1][0] + 1.5) else 2
+    # Multi-laureate chains need each resolved co-laureate; single-laureate lookups stay tight.
+    if wants_multi_people:
+        if len(scored) >= 4 and scored[3][0] >= scored[2][0] - 1.0:
+            limit = 4
+        else:
+            limit = min(len(scored), 3)
+    else:
+        # Keep only the top decisive laureate when it clearly leads #2 (saves ~2-3k tokens on single-hop runs).
+        limit = 1 if (len(scored) >= 2 and scored[0][0] >= scored[1][0] + 1.5) else 2
     out: list[dict[str, Any]] = []
     seen_u: set[str] = set()
     for _, _, _, info in scored[:limit]:
         yrs = ", ".join(info["years"])
-        for u in info["urls"]:
+        for idx_u, u in enumerate(info["urls"]):
             if u in seen_u:
                 continue
             seen_u.add(u)
             is_np = "nobelprize.org/" in u
+            u_year = info["url_years"][idx_u] if idx_u < len(info.get("url_years") or []) else ""
+            if not u_year and info["years"]:
+                u_year = info["years"][0]
             out.append(
                 {
                     "url": u,
                     "title": f"{info['name']} — Nobel Prize Facts" if is_np else f"{info['name']} - Wikipedia",
                     "snippet": f"Nobel laureate {info['name']} (year: {yrs}; born: {info['bdate'] or 'org'} {info['bplace']}). Prize motivation: {info['motiv'][:300]}",
-                    "date": f"{info['years'][0]}-10-01" if info["years"] and info["years"][0].isdigit() else None,
+                    "date": f"{u_year}-10-01" if str(u_year).isdigit() else None,
                 }
             )
     return out
