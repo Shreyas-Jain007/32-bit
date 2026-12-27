@@ -2325,8 +2325,13 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
         return []
     # Treat hyphenated "built-in" as a single concept so "built" doesn't match "Built Distributions" (PEP 600).
     q_pep = re.sub(r"\bbuilt-in\b", "builtin", q_low)
+    # Ignore contrastive "rather than / instead of / not the ..." clauses when matching the requested proposal.
+    q_pep = re.sub(r"\b(?:rather\s+than|instead\s+of|not\s+(?:the|a|an))\b[^.;]+", " ", q_pep)
     qt = _toks(q_pep) - {"built", "future", "version", "runtime", "annotations"}
     wants_accepted = "accepted" in q_low or "final" in q_low
+    wants_alias_syntax = bool(re.search(r"\balias(?:es)?\b", q_low)) and "generic" in q_low and any(
+        w in q_low for w in ("statement", "declaring", "declaration", "syntax")
+    )
     scored: list[tuple[float, dict[str, Any]]] = []
     for meta in peps.values():
         if not isinstance(meta, dict) or not meta.get("url"):
@@ -2340,6 +2345,11 @@ def _search_python_peps(query: str, deadline: float) -> list[dict[str, Any]]:
                 ov += 2.5
             elif len(w) >= 5 and any(tt.startswith(w[:5]) or w.startswith(tt[:5]) for tt in t_toks if len(tt) >= 5):
                 ov += 2.0
+        # A proposal introducing a dedicated generic-alias statement is the type-parameter syntax PEP.
+        if wants_alias_syntax and "syntax" in t_toks and any(w in t_toks for w in ("type", "parameter")):
+            ov += 6.0
+        if wants_alias_syntax and "alias" in t_toks:
+            ov += 2.0
         if ov < 2.0:
             continue
         if wants_accepted and status.lower() in ("final", "accepted", "active"):

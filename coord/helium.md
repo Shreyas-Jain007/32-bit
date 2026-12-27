@@ -33,3 +33,9 @@
 - **Done:** `open_web.py` `_match_sec_company` now recognizes an uppercase ticker symbol when possessive/punctuated (e.g. `<TICKER>'s`), so annual-report/balance-sheet queries using a ticker rather than the full company title resolve to the correct EDGAR filing. Live probes for 2023 IBM balance-sheet deferred-taxes and inventory/current-assets queries now return the `R5.htm` consolidated balance sheet with both target lines.
 - **Tests:** Added `tests/test_open_web_official.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 70 passed.
 - **Practice runs used (cumulative):** unchanged.
+
+## [2026-12-27 09:47 IST] Python PEP contrastive-clause + type-alias syntax matching fix
+- **Branch / SHA:** `fix/remaining` (pending commit)
+- **Done:** `open_web.py` PEP selection now strips contrastive clauses ("rather than / instead of / not the ...") before token scoring and recognizes a dedicated generic-alias statement as the type-parameter syntax proposal. Live in-process probe now resolves the dedicated-statement query to `PEP 695 — Type Parameter Syntax`; PEP 585/594 queries remain unchanged.
+- **Tests:** Added synthetic PEP test in `tests/test_open_web_official.py`; `OPEN_WEB_FALLBACK=0 .venv/bin/python -m pytest -q tests` -> 71 passed.
+- **Practice runs used (cumulative):** unchanged.
